@@ -8,9 +8,9 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
-from .engine import get_analyzer, get_anonymizer, get_languages
+from .engine import get_analyzer, get_anonymizer
 from .engines import DEFAULT_ENGINE, get_engine, list_engines
 
 SERVICE_NAME = "pii-service"
@@ -28,7 +28,7 @@ app = FastAPI(title="safAIr PII Service", version="0.2.0", lifespan=lifespan)
 
 
 class AnalyzeRequest(BaseModel):
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=100_000, pattern=r"\S")
     language: str = "en"
     engine: str = DEFAULT_ENGINE
 
@@ -46,6 +46,17 @@ class AnalyzeResponse(BaseModel):
     language: str
     findings: list[Finding]
 
+    @computed_field
+    @property
+    def span_count(self) -> int:
+        """Überlappende Treffer mehrerer Erkenner betreffen dieselbe Textstelle."""
+        count, end = 0, 0
+        for finding in sorted(self.findings, key=lambda item: item.start):
+            if finding.start >= end:
+                count += 1
+            end = max(end, finding.end)
+        return count
+
 
 class AnonymizeResponse(AnalyzeResponse):
     anonymized_text: str
@@ -62,12 +73,22 @@ def _resolve_engine(req: AnalyzeRequest):
             status_code=409,
             detail={"error": {"code": f"engine_{info.status}", "message": f"{info.title}: {info.detail}"}},
         )
-    if req.engine == "presidio" and req.language not in get_languages():
+    if "*" not in info.languages and req.language not in info.languages:
         raise HTTPException(
             status_code=422,
-            detail={"error": {"code": "unsupported_language", "message": f"Sprache '{req.language}' nicht aktiviert. Aktiv: {get_languages()}"}},
+            detail={"error": {"code": "unsupported_language", "message": f"{info.title} unterstützt folgende Sprachen: {', '.join(info.languages)}."}},
         )
     return engine
+
+
+def _run(operation, req: AnalyzeRequest):
+    try:
+        return operation(req.text, req.language)
+    except Exception as error:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": {"code": "engine_error", "message": "Die PII-Engine konnte den Text nicht vollständig prüfen."}},
+        ) from error
 
 
 @app.get("/health")
@@ -83,7 +104,7 @@ def engines():
 @app.post("/v1/analyze", response_model=AnalyzeResponse)
 def analyze(req: AnalyzeRequest):
     engine = _resolve_engine(req)
-    findings = engine.analyze(req.text, req.language)
+    findings = _run(engine.analyze, req)
     return AnalyzeResponse(
         engine=req.engine,
         language=req.language,
@@ -94,7 +115,7 @@ def analyze(req: AnalyzeRequest):
 @app.post("/v1/anonymize", response_model=AnonymizeResponse)
 def anonymize(req: AnalyzeRequest):
     engine = _resolve_engine(req)
-    anonymized_text, findings = engine.anonymize(req.text, req.language)
+    anonymized_text, findings = _run(engine.anonymize, req)
     return AnonymizeResponse(
         engine=req.engine,
         language=req.language,

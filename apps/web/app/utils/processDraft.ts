@@ -8,7 +8,7 @@ import type {
   RiskLevel,
   WorkflowNodeType
 } from '~/composables/useProcessMap'
-import { createBpmn } from '~/utils/bpmn'
+import { createBpmn } from './bpmn'
 
 export interface AiProcessDraft {
   name: string
@@ -49,7 +49,7 @@ function workflowType(type: string, mode: ExecutionMode): WorkflowNodeType {
 }
 
 export function materializeAiDraft(draft: AiProcessDraft): { process: BusinessProcess; document: BpmnDocument } {
-  const processId = `${slug(draft.name)}-${Date.now().toString(36)}`
+  const processId = `process-${slug(draft.name)}-${Date.now().toString(36)}`
   const laneNames = new Map(draft.lanes.map((lane) => [lane.id, lane.name]))
   const steps: ProcessStep[] = draft.activities.map((activity, index) => ({
     id: activity.id,
@@ -58,7 +58,7 @@ export function materializeAiDraft(draft: AiProcessDraft): { process: BusinessPr
     owner: draft.owner || 'Noch nicht zugewiesen',
     department: (activity.lane_id && laneNames.get(activity.lane_id)) || draft.domain || 'Fachbereich',
     risk: activity.risk,
-    toolIds: activity.execution_mode.startsWith('ai_') ? ['gpt-4o'] : [],
+    toolIds: [],
     humanApproval: activity.human_approval,
     control: activity.control || 'Kontrollmaßnahme im Review ergänzen.',
     workflowType: workflowType(activity.bpmn_element_type, activity.execution_mode),

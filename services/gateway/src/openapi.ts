@@ -39,7 +39,7 @@ export const openApiDocument = {
   openapi: '3.0.3',
   info: {
     title: 'safAIr Platform API',
-    version: '1.0.0',
+    version: '1.1.0',
     description: [
       'Zentrale API für AI Governance, Datenschutz, Guardrails, Moderation und Red Teaming.',
       '',
@@ -98,7 +98,7 @@ export const openApiDocument = {
         }
       }
     },
-    '/monitoring': {
+    '/api/monitoring': {
       get: {
         tags: ['Monitoring'],
         summary: 'Aktuellen Monitoring-Snapshot laden',
@@ -112,7 +112,7 @@ export const openApiDocument = {
         }
       }
     },
-    '/monitoring/refresh': {
+    '/api/monitoring/refresh': {
       post: {
         tags: ['Monitoring'],
         summary: 'Monitoring sofort aktualisieren',
@@ -358,7 +358,7 @@ export const openApiDocument = {
       post: {
         tags: ['Orchestrator'],
         summary: 'Policy anlegen',
-        requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/PolicyRequest' }, example: { name: 'Customer Service', config: { pii: true, guardrails: true, moderation: false } } } } },
+        requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/PolicyRequest' }, example: { name: 'Customer Service', config: { language: 'de', fail_closed: true, pii_prompt: { enabled: true, mode: 'anonymize', engine: 'presidio' }, guardrails_prompt: { enabled: true, action: 'block', engine: 'heuristic' } } } } } },
         responses: {
           201: { description: 'Gespeicherte Policy.', content: { 'application/json': { schema: { $ref: '#/components/schemas/Policy' } } } },
           ...errorResponses
@@ -369,21 +369,44 @@ export const openApiDocument = {
       put: {
         tags: ['Orchestrator'],
         summary: 'Policy aktualisieren',
-        parameters: [{ $ref: '#/components/parameters/PolicyId' }],
+        parameters: [{ $ref: '#/components/parameters/PolicyId' }, { $ref: '#/components/parameters/PolicyRevision' }],
         requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/PolicyRequest' } } } },
         responses: {
           200: { description: 'Aktualisierte Policy.', content: { 'application/json': { schema: { $ref: '#/components/schemas/Policy' } } } },
           404: { description: 'Policy ist unbekannt.' },
+          409: { description: 'Geschützte Vorlage oder zwischenzeitlich geänderte Policy.' },
           ...errorResponses
         }
       },
       delete: {
         tags: ['Orchestrator'],
         summary: 'Policy löschen',
-        parameters: [{ $ref: '#/components/parameters/PolicyId' }],
+        parameters: [{ $ref: '#/components/parameters/PolicyId' }, { $ref: '#/components/parameters/PolicyRevision' }],
         responses: {
           200: { description: 'Bestätigung der gelöschten Policy.', content: { 'application/json': { schema: { type: 'object', required: ['deleted'], properties: { deleted: { type: 'string' } } } } } },
-          409: { description: 'Policy existiert nicht oder ist eine geschützte Standard-Policy.' },
+          409: { description: 'Policy fehlt, ist geschützt oder wurde inzwischen geändert.' },
+          ...errorResponses
+        }
+      }
+    },
+    '/api/orchestrator/v1/policies/preview': {
+      post: {
+        tags: ['Orchestrator'],
+        summary: 'Policy ohne Chat-Aufruf testen',
+        description: 'Prüft eine Eingabe und optional eine Beispielantwort mit einer gespeicherten Policy oder einem Entwurf (config). Der Entwurf wird nicht gespeichert. Die gewählten Prüfdienste können externe APIs verwenden.',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/PreviewRequest' },
+              example: { policy_id: 'standard', message: 'Kontakt an max@example.com', sample_reply: 'Die Anfrage ist eingegangen.' }
+            }
+          }
+        },
+        responses: {
+          200: { description: 'Ergebnis mit Prüfprotokoll.', content: { 'application/json': { schema: { $ref: '#/components/schemas/PipelineResult' } } } },
+          404: { description: 'Die angegebene Policy ist unbekannt.' },
+          409: { description: 'Die gespeicherte Policy ist ungültig oder wurde inzwischen geändert.' },
           ...errorResponses
         }
       }
@@ -403,8 +426,9 @@ export const openApiDocument = {
           }
         },
         responses: {
-          200: { description: 'Antwort und Ergebnisse der Safety-Pipeline.', content: { 'application/json': { schema: jsonObject } } },
+          200: { description: 'Antwort und Ergebnisse der Safety-Pipeline.', content: { 'application/json': { schema: { $ref: '#/components/schemas/PipelineResult' } } } },
           404: { description: 'Die angegebene Policy ist unbekannt.' },
+          409: { description: 'Die gespeicherte Policy ist ungültig oder wurde inzwischen geändert.' },
           ...errorResponses
         }
       }
@@ -456,6 +480,12 @@ export const openApiDocument = {
         required: true,
         description: 'Stabile ID der Policy.',
         schema: { type: 'string' }
+      },
+      PolicyRevision: {
+        name: 'revision',
+        in: 'query',
+        description: 'Zuletzt gelesene Version. Bei einem Konflikt bleibt die aktuelle Policy erhalten.',
+        schema: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }
       }
     },
     schemas: {
@@ -495,6 +525,7 @@ export const openApiDocument = {
           status: { type: 'string', example: 'ready' },
           detail: { type: 'string' },
           docs_url: { type: 'string', format: 'uri' },
+          languages: { type: 'array', items: { type: 'string' } },
           scopes: { type: 'array', items: { type: 'string' } }
         },
         additionalProperties: true
@@ -511,8 +542,8 @@ export const openApiDocument = {
         type: 'object',
         required: ['text'],
         properties: {
-          text: { type: 'string', minLength: 1 },
-          language: { type: 'string', default: 'en', enum: ['en', 'de'] },
+          text: { type: 'string', minLength: 1, maxLength: 100000 },
+          language: { type: 'string', default: 'en', enum: ['en', 'de', 'es'] },
           engine: { type: 'string', default: 'presidio', example: 'presidio' }
         }
       },
@@ -529,10 +560,11 @@ export const openApiDocument = {
       },
       PiiAnalysis: {
         type: 'object',
-        required: ['engine', 'language', 'findings'],
+        required: ['engine', 'language', 'findings', 'span_count'],
         properties: {
           engine: { type: 'string' },
           language: { type: 'string' },
+          span_count: { type: 'integer', minimum: 0, description: 'Anzahl der Textstellen. Überlappende Erkennungen zählen einmal.' },
           findings: { type: 'array', items: { $ref: '#/components/schemas/PiiFinding' } }
         }
       },
@@ -546,7 +578,7 @@ export const openApiDocument = {
         type: 'object',
         required: ['text'],
         properties: {
-          text: { type: 'string', minLength: 1 },
+          text: { type: 'string', minLength: 1, maxLength: 100000 },
           engine: { type: 'string', default: 'heuristic' }
         }
       },
@@ -554,7 +586,7 @@ export const openApiDocument = {
         type: 'object',
         required: ['text'],
         properties: {
-          text: { type: 'string', minLength: 1 },
+          text: { type: 'string', minLength: 1, maxLength: 100000 },
           role: { type: 'string', enum: ['user', 'assistant'], default: 'user' }
         }
       },
@@ -606,12 +638,51 @@ export const openApiDocument = {
           log_tail: { type: 'string' }
         }
       },
+      PolicyConfig: {
+        type: 'object',
+        minProperties: 1,
+        additionalProperties: false,
+        properties: {
+          fail_closed: { type: 'boolean', default: false },
+          language: { type: 'string', enum: ['de', 'en', 'es'], default: 'de' },
+          llm: {
+            type: 'object',
+            properties: {
+              provider: { type: 'string', enum: ['ollama', 'openai', 'anthropic'] },
+              model: { type: 'string', minLength: 1, maxLength: 200 }
+            }
+          },
+          pii_prompt: { $ref: '#/components/schemas/PiiCheck' },
+          guardrails_prompt: { $ref: '#/components/schemas/GuardrailCheck' },
+          moderation_prompt: { $ref: '#/components/schemas/ModerationCheck' },
+          guardrails_output: { $ref: '#/components/schemas/GuardrailCheck' },
+          moderation_output: { $ref: '#/components/schemas/ModerationCheck' },
+          pii_output: { $ref: '#/components/schemas/PiiCheck' }
+        }
+      },
+      PiiCheck: {
+        type: 'object', required: ['enabled'],
+        properties: {
+          enabled: { type: 'boolean' }, engine: { type: 'string', default: 'presidio' },
+          mode: { type: 'string', enum: ['anonymize', 'block'] }
+        }
+      },
+      ModerationCheck: {
+        type: 'object', required: ['enabled'],
+        properties: { enabled: { type: 'boolean' }, action: { type: 'string', enum: ['warn', 'block'] } }
+      },
+      GuardrailCheck: {
+        allOf: [
+          { $ref: '#/components/schemas/ModerationCheck' },
+          { type: 'object', properties: { engine: { type: 'string', default: 'heuristic' } } }
+        ]
+      },
       PolicyRequest: {
         type: 'object',
         required: ['name', 'config'],
         properties: {
-          name: { type: 'string', minLength: 1 },
-          config: jsonObject
+          name: { type: 'string', minLength: 1, maxLength: 120 },
+          config: { $ref: '#/components/schemas/PolicyConfig' }
         }
       },
       Policy: {
@@ -619,27 +690,65 @@ export const openApiDocument = {
         properties: {
           id: { type: 'string' },
           name: { type: 'string' },
-          config: jsonObject
+          builtin: { type: 'boolean' },
+          revision: { type: 'integer', minimum: 1 },
+          config: { $ref: '#/components/schemas/PolicyConfig' }
         },
         additionalProperties: true
+      },
+      PreviewRequest: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['message'],
+        not: { anyOf: [{ required: ['config', 'policy_id'] }, { required: ['config', 'policy_revision'] }] },
+        properties: {
+          message: { type: 'string', minLength: 1, maxLength: 100000 },
+          sample_reply: { type: 'string', nullable: true, minLength: 1, maxLength: 100000 },
+          policy_id: { type: 'string', minLength: 1, description: 'Ohne Auswahl oder Entwurf gilt standard.' },
+          policy_revision: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+          config: { $ref: '#/components/schemas/PolicyConfig' }
+        }
+      },
+      PipelineResult: {
+        type: 'object',
+        required: ['reply', 'blocked', 'blocked_step', 'processed_prompt', 'trace'],
+        properties: {
+          reply: { type: 'string' },
+          blocked: { type: 'boolean' },
+          blocked_step: { type: 'string', nullable: true },
+          processed_prompt: { type: 'string', description: 'Eingabe nach erfolgreich durchlaufener Eingangsprüfung, sonst leer.' },
+          trace: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                step: { type: 'string' },
+                status: { type: 'string', enum: ['ok', 'skipped', 'modified', 'warned', 'blocked', 'error'] },
+                duration_ms: { type: 'integer' }, detail: { type: 'string' }, data: jsonObject
+              }
+            }
+          }
+        }
       },
       ChatMessage: {
         type: 'object',
         required: ['role', 'content'],
         properties: {
-          role: { type: 'string', enum: ['user', 'assistant', 'system'] },
-          content: { type: 'string' }
+          role: { type: 'string', enum: ['user', 'assistant'] },
+          content: { type: 'string', minLength: 1, maxLength: 100000 }
         }
       },
       ChatRequest: {
         type: 'object',
+        additionalProperties: false,
         required: ['message'],
         properties: {
-          message: { type: 'string', minLength: 1 },
-          history: { type: 'array', maxItems: 50, default: [], items: { $ref: '#/components/schemas/ChatMessage' } },
+          message: { type: 'string', minLength: 1, maxLength: 100000 },
+          history: { type: 'array', description: 'Maximal 100.000 Zeichen einschließlich zweier Zeilenumbrüche zwischen Nachrichten.', maxItems: 50, default: [], items: { $ref: '#/components/schemas/ChatMessage' } },
           policy_id: { type: 'string', default: 'standard' },
+          policy_revision: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
           provider: { type: 'string', nullable: true },
-          model: { type: 'string', nullable: true }
+          model: { type: 'string', nullable: true, minLength: 1, maxLength: 200 }
         }
       },
       ProcessGenerationRequest: {
@@ -698,7 +807,6 @@ export const openApiDocument = {
 } as const
 
 export const swaggerTheme = `
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap');
 :root { --ink:#171714; --paper:#f1efe8; --surface:#f8f6ef; --acid:#d8ff55; --blue:#5c76ff; --line:rgba(23,23,20,.22); }
 html, body { background:var(--paper); color:var(--ink); font-family:'DM Sans',sans-serif; }
 body::before { content:''; position:fixed; z-index:9999; inset:0; pointer-events:none; opacity:.08; background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='4' stitchTiles='stitchTiles'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.14'/%3E%3C/svg%3E"); mix-blend-mode:multiply; }

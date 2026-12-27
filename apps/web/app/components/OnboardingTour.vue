@@ -36,49 +36,49 @@ const emit = defineEmits<{
 const defaultSteps: TourStep[] = [
   {
     eyebrow: 'Willkommen bei safAIr',
-    title: 'Ihr AI-Governance Workspace',
-    description: 'In weniger als einer Minute zeigen wir Ihnen, wo Management-Kennzahlen, Prozesse, Risiken und der technische Betrieb zusammenlaufen.'
+    title: 'Willkommen im Arbeitsbereich',
+    description: 'Diese kurze Tour zeigt dir, wie du Prozesse erfasst, offene Kontrollen findest und eine Policy testest. Du kannst sie jederzeit überspringen.'
   },
   {
-    eyebrow: '01 · Management',
-    title: 'Die Lage auf einen Blick',
-    description: 'Das Management Dashboard trennt Automatisierungsgrad, KI-Anteil und zusätzliches Automatisierungspotenzial und bündelt diese Werte mit Governance Score und Handlungsfeldern.',
+    eyebrow: '01 · Übersicht',
+    title: 'Wo besteht Handlungsbedarf?',
+    description: 'Das Dashboard bündelt offene Punkte. Du kannst sie als CSV exportieren oder direkt zur betroffenen Aktivität oder zum Datenfluss springen.',
     target: '[data-onboarding="dashboard-link"]'
   },
   {
     eyebrow: '02 · Prozesse',
-    title: 'Vom Portfolio bis zum nativen BPMN',
-    description: 'In der Prozesslandkarte sehen Sie Abteilungen und Übergaben. Im Designer bearbeiten Sie echtes BPMN, nutzen Aufräumen und Vollbild oder lassen aus Text und Sprache einen prüfbaren Entwurf erzeugen.',
+    title: 'Deine eigene Prozesskarte',
+    description: 'Starte mit Beispielen, einer leeren Karte oder einem BPMN-Import. Änderungen bleiben in diesem Browser. Lade eine Sicherung für andere Geräte herunter.',
     target: '[data-onboarding="process-map-link"]'
   },
   {
     eyebrow: '03 · Betrieb',
-    title: 'Services und Endpunkte überwachen',
-    description: 'Das Monitoring zeigt Verfügbarkeit, Latenzen und Probleme der Plattform sowie der angeschlossenen AI-Services.',
+    title: 'Dienste im Blick behalten',
+    description: 'Das Monitoring zeigt, welche Dienste erreichbar sind, welche Probleme auftreten und welche optionalen Komponenten noch fehlen.',
     target: '[data-onboarding="monitoring-link"]'
   },
   {
     eyebrow: '04 · Governance',
-    title: 'Regeln und Tool-Inventar verbinden',
-    description: 'Policies und der AI-Tool-Katalog bilden die Governance-Ebene über der Prozesslandschaft und schaffen nachvollziehbare Verantwortlichkeiten.',
+    title: 'Regeln festlegen',
+    description: 'Kopiere eine vorhandene Policy und lege für Eingaben und Antworten fest, wann Inhalte maskiert, gemeldet oder blockiert werden.',
     target: '[data-onboarding="governance-group"]'
   },
   {
-    eyebrow: '05 · Entwicklung',
-    title: 'API-Dokumentation für Integrationen',
-    description: 'Entwickler finden hier die interaktive Swagger-Dokumentation und können geschützte Endpunkte direkt nachvollziehen.',
+    eyebrow: '05 · Playground',
+    title: 'Testen ohne Chat-Modell',
+    description: 'Probiere eine Beispieleingabe aus und vergleiche zwei Policies. Der Prüfverlauf zeigt, welche Schritte den Text ändern oder die Anfrage stoppen.',
+    target: '[data-onboarding="playground-link"]'
+  },
+  {
+    eyebrow: '06 · Entwicklung',
+    title: 'API-Dokumentation',
+    description: 'In der interaktiven Dokumentation findest du die Schnittstellen für deine eigenen Integrationen.',
     target: '[data-onboarding="api-docs-link"]'
   },
   {
-    eyebrow: '06 · Navigation',
-    title: 'Mehr Platz mit der Icon-Leiste',
-    description: 'Auf dem Desktop lässt sich die Sidebar dauerhaft einklappen. Während einer Tour öffnet sie sich automatisch und kehrt danach in den gespeicherten Zustand zurück.',
-    target: '[data-onboarding="sidebar-shell"]'
-  },
-  {
     eyebrow: 'Geschafft',
-    title: 'Sie können jederzeit zurückkehren',
-    description: 'Über „Einführung starten“ lässt sich diese Tour jederzeit erneut öffnen. Der Abschluss wird nur in diesem Browser gespeichert.',
+    title: 'Jederzeit wiederholen',
+    description: 'Über „Einführung starten“ kannst du diese Tour erneut öffnen. In der Prozesslandkarte findest du eine eigene Anleitung zum Designer.',
     target: '[data-onboarding="onboarding-restart"]'
   }
 ]
@@ -97,6 +97,9 @@ const panelStyle = ref<Record<string, string>>({
 })
 const hasTarget = ref(false)
 let panelObserver: ResizeObserver | undefined
+let startTimer: ReturnType<typeof setTimeout> | undefined
+let previousFocus: HTMLElement | null = null
+let transition = 0
 
 const currentStep = computed(() => tourSteps.value[currentIndex.value] ?? tourSteps.value[0]!)
 const isLastStep = computed(() => currentIndex.value === tourSteps.value.length - 1)
@@ -181,9 +184,10 @@ async function updatePosition(scrollTarget = false) {
     return
   }
 
-  if (scrollTarget) target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' })
+  if (scrollTarget) target.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'center', inline: 'nearest' })
   await nextTick()
   await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+  if (!active.value || !target.isConnected) return
   const rect = target.getBoundingClientRect()
   const padding = 7
   highlightStyle.value = {
@@ -200,19 +204,25 @@ function stepUsesNavigation() {
 }
 
 async function showStep(index: number) {
+  const id = ++transition
   currentIndex.value = Math.min(Math.max(index, 0), tourSteps.value.length - 1)
   emit('stepChange', currentIndex.value)
   await nextTick()
+  if (id !== transition) return
   const navigationStep = stepUsesNavigation()
   emit('navigationVisibility', navigationStep)
   const delay = Math.max(navigationStep ? 220 : 0, props.stepDelay)
   if (delay) await new Promise((resolve) => window.setTimeout(resolve, delay))
+  if (id !== transition) return
   await updatePosition(true)
   await nextTick()
-  panel.value?.focus({ preventScroll: true })
+  if (id === transition) panel.value?.focus({ preventScroll: true })
 }
 
 function start() {
+  clearTimeout(startTimer)
+  if (active.value) return
+  previousFocus = document.activeElement as HTMLElement | null
   active.value = true
   nextTick(() => {
     panelObserver?.disconnect()
@@ -225,10 +235,15 @@ function start() {
 }
 
 function finish(status: StoredTourState['status']) {
+  transition++
   storeState(status)
   active.value = false
   panelObserver?.disconnect()
   emit('navigationVisibility', false)
+  nextTick(() => {
+    if (previousFocus?.isConnected && !previousFocus.closest('[inert]')) previousFocus.focus({ preventScroll: true })
+    else document.getElementById('main-content')?.focus({ preventScroll: true })
+  })
 }
 
 function next() {
@@ -245,6 +260,16 @@ function previous() {
 
 function handleKeydown(event: KeyboardEvent) {
   if (!active.value) return
+  if (event.key === 'Tab' && panel.value) {
+    // Safari kann Schaltflächen bei der systemweiten Tab-Navigation überspringen.
+    event.preventDefault()
+    const buttons = Array.from(panel.value.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
+    const index = buttons.findIndex(button => button === document.activeElement)
+    const next = event.shiftKey ? (index <= 0 ? buttons.length - 1 : index - 1) : (index + 1) % buttons.length
+    buttons[next]?.focus()
+    return
+  }
+  if (['Escape', 'ArrowRight', 'ArrowLeft'].includes(event.key)) event.preventDefault()
   if (event.key === 'Escape') finish('skipped')
   if (event.key === 'ArrowRight') next()
   if (event.key === 'ArrowLeft') previous()
@@ -259,10 +284,14 @@ onMounted(() => {
   window.addEventListener('resize', handleViewportChange)
   window.addEventListener('scroll', handleViewportChange, true)
 
-  if (props.autoStart && !readStoredState()) window.setTimeout(start, props.autoStartDelay)
+  if (props.autoStart && !readStoredState()) startTimer = setTimeout(() => {
+    if (props.autoStart && document.activeElement === document.body && !document.querySelector('dialog[open], .tour')) start()
+  }, props.autoStartDelay)
 })
 
 onBeforeUnmount(() => {
+  transition++
+  clearTimeout(startTimer)
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('resize', handleViewportChange)
   window.removeEventListener('scroll', handleViewportChange, true)

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { Handle, Position, type NodeProps } from '@vue-flow/core'
+import { Handle, Position, type Node, type NodeProps } from '@xyflow/vue'
 import type { ProcessStep } from '~/composables/useProcessMap'
 
-const props = defineProps<NodeProps<ProcessStep>>()
+const props = defineProps<NodeProps<Node<ProcessStep & Record<string, unknown>>>>()
 const { findTool } = useProcessMap()
 
 const typeLabel: Record<string, string> = {
@@ -92,7 +92,7 @@ const riskLabel: Record<string, string> = { low: 'Niedrig', medium: 'Mittel', hi
 .node-risk { margin-left: auto; padding: 3px 6px; border-radius: 99px; font-size: 8.5px; font-weight: 800; }.node-risk--low { color: #168a5b; background: #eaf8f1; }.node-risk--medium { color: #d98212; background: #fff5e5; }.node-risk--high { color: #d64242; background: #fff0f0; }
 .node-body { min-height: 76px; padding: 11px 12px 8px; }
 .node-department { display: block; overflow: hidden; color: #354dcc; font-size: 9px; font-weight: 800; letter-spacing: .4px; text-overflow: ellipsis; text-transform: uppercase; white-space: nowrap; }
-.node-body strong { margin-top: 5px; display: block; overflow: hidden; font-family: 'Space Grotesk', sans-serif; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.node-body strong { margin-top: 5px; display: block; overflow: hidden; font-family: 'Space Grotesk Variable', sans-serif; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .node-body p { margin: 6px 0 0; display: -webkit-box; overflow: hidden; color: #575750; font-size: 10px; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .node-footer { min-height: 35px; padding: 6px 11px; display: flex; align-items: center; justify-content: space-between; border-top: 1px solid #edf0f4; }
 .node-tools { display: flex; padding-left: 3px; }.node-tools > span, .node-tools > i { width: 21px; height: 21px; margin-left: -3px; display: grid; place-items: center; border: 2px solid #fff; border-radius: 6px; color: #fff; font-size: 5.8px; font-style: normal; font-weight: 800; }.node-tools > i { background: #e9edf3; color: #69778c; }

@@ -1,3 +1,5 @@
+import { validateSnapshot, type ProcessSnapshot } from '../utils/processBackup'
+
 export type RiskLevel = 'low' | 'medium' | 'high'
 export type ProcessStatus = 'active' | 'pilot' | 'planned'
 export type ToolStatus = 'active' | 'pilot' | 'planned'
@@ -11,7 +13,10 @@ export type DataSensitivity = 'unclassified' | 'public' | 'internal' | 'confiden
 export type DataFlowDirection = 'inbound' | 'outbound' | 'internal'
 export type DataFlowAiRole = 'ai_input' | 'retrieval_context' | 'ai_output' | 'tool_to_tool' | 'training_or_evaluation'
 export type DataFlowControlStatus = 'covered' | 'review_required' | 'blocked'
-export type DataFlowMonitoringStatus = 'not_connected' | 'expected' | 'observed' | 'deviation'
+export const flowMonitoringLabels = {
+  expected: 'Erwartet', observed: 'Beobachtet', deviation: 'Abweichung', not_connected: 'Ohne Angabe'
+}
+export type DataFlowMonitoringStatus = keyof typeof flowMonitoringLabels
 
 export interface ProcessRelation {
   id: string
@@ -92,6 +97,7 @@ export interface DataFlowGap {
   priority: 'high' | 'medium'
   processId: string
   dataFlowId?: string
+  relationId?: string
   title: string
   detail: string
 }
@@ -572,9 +578,8 @@ function inferBpmnElementType(step: RawProcessStep, workflowType: WorkflowNodeTy
 }
 
 function inferExecutionMode(step: RawProcessStep, bpmnElementType: string): ExecutionMode {
-  if (step.executionMode === 'ai_autonomous') return step.executionMode
-  if (step.toolIds.some((id) => modelToolIds.has(id))) return 'ai_assisted'
   if (step.executionMode) return step.executionMode
+  if (step.toolIds.some((id) => modelToolIds.has(id))) return 'ai_assisted'
   if (automatedBpmnTypes.has(bpmnElementType)) return 'rule_automated'
   return 'manual'
 }
@@ -667,7 +672,7 @@ function normalizeProcesses(input: RawBusinessProcess[]): BusinessProcess[] {
         id: relation.id || `${rawProcess.id}-relation-${index + 1}`
       })),
       steps,
-      connections: storedConnections.length
+      connections: rawProcess.connections !== undefined
         ? storedConnections.map((edge) => ({ ...edge, condition: edge.condition ?? 'always' }))
         : buildDefaultConnections(rawProcess.id, steps)
     }
@@ -870,6 +875,7 @@ function migrateLegacyDataFlows(rawProcesses: RawBusinessProcess[], processes: B
   return normalizeDataFlows(migrated, processes)
 }
 
+export const createDefaultProcesses = () => cloneDefaults()
 export const createComplexDemoProcesses = () => cloneComplexDemo()
 export const createDefaultDataFlows = () => cloneDefaultDataFlows()
 const storageKey = 'safair-process-map-v5'
@@ -890,16 +896,35 @@ export function isAiDataFlowStep(step: ProcessStep): boolean {
   )
 }
 
+const piiTools = new Set(['presidio', 'scrubadub', 'gcp-dlp', 'aws-comprehend'])
+
+export function missingPiiProtection(flow: DataFlow) {
+  return flow.sensitivity === 'personal' && !flow.linkedGuardrailIds.some(id => piiTools.has(id))
+}
+
+export function hasOwner(owner: string) {
+  return Boolean(owner.trim() && owner.trim() !== 'Noch nicht zugewiesen')
+}
+
+export function governanceIssues(step: ProcessStep) {
+  const issues: string[] = []
+  if (!hasOwner(step.owner)) issues.push('Verantwortung fehlt')
+  if (!step.control.trim() || ['Kontrollmaßnahme definieren.', 'Kontrollmaßnahme nach Import prüfen.', 'Kontrollmaßnahme im Review ergänzen.'].includes(step.control.trim())) {
+    issues.push('Kontrolle fehlt')
+  }
+  if (step.risk === 'high' && !step.humanApproval) issues.push('Manuelle Freigabe fehlt')
+  return issues
+}
+
 export function dataFlowIssues(flow: DataFlow): string[] {
   const issues: string[] = []
   if (!flow.dataCategories.length) issues.push('Datenkategorien fehlen')
   if (flow.sensitivity === 'unclassified') issues.push('Sensitivität nicht klassifiziert')
-  if (!flow.owner.trim()) issues.push('Owner fehlt')
+  if (!hasOwner(flow.owner)) issues.push('Owner fehlt')
   if (!flow.sourceSystem.trim()) issues.push('Quellsystem fehlt')
   if (!flow.targetSystem.trim() && !flow.targetProcessId) issues.push('Ziel fehlt')
   if (flow.isExternal && flow.controlStatus === 'review_required') issues.push('Externe Kontrolle prüfen')
-  const hasPiiProtection = flow.linkedGuardrailIds.some((id) => ['presidio', 'scrubadub'].includes(id))
-  if (flow.sensitivity === 'personal' && !hasPiiProtection) issues.push('PII-Schutz fehlt')
+  if (missingPiiProtection(flow)) issues.push('PII-Schutz fehlt')
   if (flow.controlStatus === 'blocked' && !flow.controlNote.trim()) issues.push('Blockiergrund fehlt')
   return issues
 }
@@ -921,12 +946,14 @@ export function analyzeDataFlowGaps(processes: BusinessProcess[], dataFlows: Dat
       detail: `${process.name} nutzt KI, hat aber keinen dokumentierten Input oder Retrieval-Kontext.`
     })
     for (const relation of process.relations.filter((item) => item.type === 'handoff')) {
-      const covered = dataFlows.some((flow) => flow.sourceProcessId === process.id && flow.targetProcessId === relation.targetId && flow.sensitivity !== 'unclassified')
-      if (!covered) gaps.push({
+      const transfers = dataFlows.filter(flow => flow.sourceProcessId === process.id && flow.targetProcessId === relation.targetId)
+      if (!transfers.some(flow => flow.sensitivity !== 'unclassified')) gaps.push({
         id: `gap-handoff-${process.id}-${relation.id}`,
         type: 'handoff_unclassified',
         priority: 'medium',
         processId: process.id,
+        dataFlowId: transfers[0]?.id,
+        relationId: relation.id,
         title: 'Prozessübergabe ohne klassifizierte Daten',
         detail: `${relation.label}: Die Übergabe ist fachlich verknüpft, aber noch nicht als Datenfluss klassifiziert.`
       })
@@ -942,7 +969,7 @@ export function analyzeDataFlowGaps(processes: BusinessProcess[], dataFlows: Dat
       title: 'Externer Datenfluss ohne bestätigte Kontrolle',
       detail: `${flow.label}: Die Kontrolle für ${flow.targetSystem || 'das externe Ziel'} muss geprüft werden.`
     })
-    if (flow.sensitivity === 'personal' && !flow.linkedGuardrailIds.some((id) => ['presidio', 'scrubadub'].includes(id))) gaps.push({
+    if (missingPiiProtection(flow)) gaps.push({
       id: `gap-personal-${flow.id}`,
       type: 'personal_unprotected',
       priority: 'high',
@@ -951,7 +978,7 @@ export function analyzeDataFlowGaps(processes: BusinessProcess[], dataFlows: Dat
       title: 'Personenbezogene Daten ohne PII-Schutz',
       detail: `${flow.label}: Es ist keine PII-Redaktion oder Anonymisierung verknüpft.`
     })
-    if (!flow.owner.trim()) gaps.push({
+    if (!hasOwner(flow.owner)) gaps.push({
       id: `gap-owner-${flow.id}`,
       type: 'owner_missing',
       priority: 'medium',
@@ -970,7 +997,7 @@ export function calculateProcessMetrics(input: Array<BusinessProcess | ProcessSt
   const ai = steps.filter((step) => step.executionMode === 'ai_assisted' || step.executionMode === 'ai_autonomous')
   const manual = steps.filter((step) => step.executionMode === 'manual')
   const potential = manual.filter((step) => step.automationPotential === 'partial' || step.automationPotential === 'full')
-  const governed = steps.filter((step) => step.owner.trim() && step.control.trim() && (step.risk !== 'high' || step.humanApproval))
+  const governed = steps.filter(step => !governanceIssues(step).length)
   const percent = (part: number, total: number) => total ? Math.round((part / total) * 100) : 0
   return {
     activities: steps.length,
@@ -996,47 +1023,95 @@ export function useProcessMap() {
   const demoPreset = useState<DemoPreset>('process-demo-preset', () => 'compact')
   const storageLoaded = useState<boolean>('business-processes-loaded', () => false)
 
-  onMounted(() => {
-    if (storageLoaded.value) return
-    try {
-      const stored = localStorage.getItem(storageKey)
-      if (stored) {
-        const parsed = JSON.parse(stored) as { processes?: RawBusinessProcess[]; dataFlows?: RawDataFlow[]; bpmnDocuments?: BpmnDocument[]; demoPreset?: DemoPreset }
-        const rawProcesses = parsed.processes ?? []
-        processes.value = normalizeProcesses(rawProcesses)
-        dataFlows.value = normalizeDataFlows(parsed.dataFlows ?? [], processes.value)
-        bpmnDocuments.value = Array.isArray(parsed.bpmnDocuments) ? parsed.bpmnDocuments : []
-        demoPreset.value = parsed.demoPreset ?? 'custom'
-      } else {
-        const legacy = localStorage.getItem(previousStorageKey) ?? localStorage.getItem(olderV3StorageKey) ?? localStorage.getItem(olderStorageKey) ?? localStorage.getItem(legacyStorageKey)
-        if (legacy) {
-          const parsedLegacy = JSON.parse(legacy) as RawBusinessProcess[] | { processes?: RawBusinessProcess[]; dataFlows?: RawDataFlow[]; bpmnDocuments?: BpmnDocument[]; demoPreset?: DemoPreset }
-          if (Array.isArray(parsedLegacy)) {
-            processes.value = normalizeProcesses(parsedLegacy)
-            dataFlows.value = migrateLegacyDataFlows(parsedLegacy, processes.value)
-            demoPreset.value = 'custom'
-          } else {
-            const rawProcesses = parsedLegacy.processes ?? []
-            processes.value = normalizeProcesses(rawProcesses)
-            dataFlows.value = parsedLegacy.dataFlows?.length
-              ? normalizeDataFlows(parsedLegacy.dataFlows, processes.value)
-              : migrateLegacyDataFlows(rawProcesses, processes.value)
-            bpmnDocuments.value = Array.isArray(parsedLegacy.bpmnDocuments) ? parsedLegacy.bpmnDocuments : []
-            demoPreset.value = parsedLegacy.demoPreset ?? 'custom'
-          }
-        }
-        localStorage.setItem(storageKey, JSON.stringify({ processes: processes.value, dataFlows: dataFlows.value, bpmnDocuments: bpmnDocuments.value, demoPreset: demoPreset.value }))
-      }
-    } catch {
-      // Keep the curated defaults when browser data is unavailable or invalid.
-    }
-    storageLoaded.value = true
-  })
+  const storageProblem = useState<'unavailable' | 'conflict' | 'invalid' | null>('process-storage-problem', () => null)
+  const unreadableMap = useState<string | null>('unreadable-process-map', () => null)
 
-  watch([processes, dataFlows, bpmnDocuments, demoPreset], () => {
-    if (!import.meta.client || !storageLoaded.value) return
-    localStorage.setItem(storageKey, JSON.stringify({ processes: processes.value, dataFlows: dataFlows.value, bpmnDocuments: bpmnDocuments.value, demoPreset: demoPreset.value }))
-  }, { deep: true })
+  function snapshot(): ProcessSnapshot {
+    return { processes: processes.value, dataFlows: dataFlows.value, bpmnDocuments: bpmnDocuments.value, demoPreset: demoPreset.value }
+  }
+
+  function replaceSnapshot(next: ProcessSnapshot) {
+    processes.value = next.processes
+    dataFlows.value = next.dataFlows
+    bpmnDocuments.value = next.bpmnDocuments
+    demoPreset.value = next.demoPreset
+  }
+
+  // Ein einziger Watcher im App-Layout, unabhängig von der Anzahl offener Komponenten.
+  function bindStorage() {
+    let lastStored: string | null = null
+    function persist() {
+      if (storageProblem.value === 'invalid' || storageProblem.value === 'conflict') return
+      try {
+        if (localStorage.getItem(storageKey) !== lastStored) {
+          storageProblem.value = 'conflict'
+          return
+        }
+        const content = JSON.stringify(snapshot())
+        if (content !== lastStored) localStorage.setItem(storageKey, content)
+        lastStored = content
+        storageProblem.value = null
+      } catch {
+        storageProblem.value = 'unavailable'
+      }
+    }
+
+    function handleStorageChange(event: StorageEvent) {
+      if ((event.key === storageKey || event.key === null) && event.newValue !== lastStored) storageProblem.value = 'conflict'
+    }
+
+    onMounted(() => {
+      try {
+        lastStored = localStorage.getItem(storageKey)
+        const legacy = lastStored === null
+          ? localStorage.getItem(previousStorageKey) ?? localStorage.getItem(olderV3StorageKey) ?? localStorage.getItem(olderStorageKey) ?? localStorage.getItem(legacyStorageKey)
+          : null
+        const raw = lastStored ?? legacy
+        if (raw !== null) {
+          try {
+            const parsed = JSON.parse(raw)
+            if (legacy !== null) {
+              const oldProcesses = Array.isArray(parsed) ? parsed : parsed.processes
+              const migrated = normalizeProcesses(oldProcesses)
+              replaceSnapshot(validateSnapshot({
+                processes: migrated,
+                dataFlows: parsed.dataFlows === undefined
+                  ? migrateLegacyDataFlows(oldProcesses, migrated)
+                  : normalizeDataFlows(parsed.dataFlows, migrated),
+                bpmnDocuments: parsed.bpmnDocuments ?? [],
+                demoPreset: parsed.demoPreset ?? 'custom'
+              }))
+              persist()
+            } else {
+              replaceSnapshot(validateSnapshot(parsed))
+            }
+          } catch {
+            // Beschädigte Daten nicht durch Beispieldaten überschreiben.
+            unreadableMap.value = raw
+            storageProblem.value = 'invalid'
+          }
+        } else {
+          persist()
+        }
+      } catch {
+        storageProblem.value = 'unavailable'
+      }
+      storageLoaded.value = true
+      window.addEventListener('storage', handleStorageChange)
+      watch([processes, dataFlows, bpmnDocuments, demoPreset], persist, { deep: true })
+    })
+    onBeforeUnmount(() => window.removeEventListener('storage', handleStorageChange))
+  }
+
+  function restoreSnapshot(next: ProcessSnapshot) {
+    if (storageProblem.value === 'conflict') throw new Error('Die Karte wurde in einem anderen Tab geändert. Lade die Seite neu.')
+    // Nur ein ausdrücklich bestätigter Import darf eine unlesbare Karte ersetzen.
+    if (storageProblem.value === 'invalid') {
+      storageProblem.value = null
+      unreadableMap.value = null
+    }
+    replaceSnapshot(next)
+  }
 
   const metrics = computed(() => calculateProcessMetrics(processes.value))
   const totalSteps = computed(() => metrics.value.activities)
@@ -1048,7 +1123,7 @@ export function useProcessMap() {
   ))
   const openHighRisks = computed(() => processes.value.flatMap((process) =>
     process.steps
-      .filter((step) => step.risk === 'high' && (!step.control.trim() || (step.executionMode.startsWith('ai_') && !step.humanApproval)))
+      .filter(step => isBpmnActivity(step) && step.risk === 'high' && governanceIssues(step).length)
       .map((step) => ({ process, step }))
   ))
 
@@ -1100,36 +1175,26 @@ export function useProcessMap() {
 
   function addProcess(name: string, owner: string, landscapeLayer: LandscapeLayer = 'support', domain = 'Fachbereich') {
     const id = `process-${Date.now()}`
+    const steps: ProcessStep[] = (['trigger', 'task', 'end'] as const).map((type, index) => ({
+      id: `${id}-step-${index + 1}`,
+      title: { trigger: 'Start', task: 'Erste Aufgabe', end: 'Ende' }[type],
+      description: '',
+      owner,
+      department: domain || 'Fachbereich',
+      risk: type === 'task' ? 'medium' : 'low',
+      toolIds: [],
+      humanApproval: false,
+      control: '',
+      workflowType: type,
+      bpmnElementType: { trigger: 'bpmn:StartEvent', task: 'bpmn:Task', end: 'bpmn:EndEvent' }[type],
+      executionMode: 'manual',
+      automationPotential: 'none',
+      position: { x: 80 + index * 205, y: type === 'task' ? 140 : 160 }
+    }))
     processes.value.push({
-      id,
-      name,
-      description: 'Neuer Geschäftsprozess – Beschreibung und Governance-Details ergänzen.',
-      owner: owner || 'Noch nicht zugewiesen',
-      status: 'planned',
-      maturity: 20,
-      volume: 'Volumen noch offen',
-      landscapeLayer,
-      domain: domain || 'Fachbereich',
-      relations: [],
-      steps: [
-        {
-          id: `${id}-step-1`,
-          title: 'Prozessschritt 1',
-          description: 'Beschreibung des Prozessschritts ergänzen.',
-          owner: owner || 'Noch nicht zugewiesen',
-          department: 'Fachbereich',
-          risk: 'medium',
-          toolIds: [],
-          humanApproval: true,
-          control: 'Kontrollmaßnahme definieren.',
-          workflowType: 'trigger',
-          bpmnElementType: 'bpmn:StartEvent',
-          executionMode: 'manual',
-          automationPotential: 'none',
-          position: { x: 80, y: 160 }
-        }
-      ],
-      connections: []
+      id, name, description: '', owner, status: 'planned', maturity: 0, volume: '',
+      landscapeLayer, domain: domain || 'Fachbereich', relations: [], steps,
+      connections: buildDefaultConnections(id, steps)
     })
     markCustom()
     return id
@@ -1264,8 +1329,33 @@ export function useProcessMap() {
     demoPreset.value = preset
   }
 
+  function removeProcess(id: string) {
+    const removed = processes.value.find(process => process.id === id)
+    if (!removed) return
+    processes.value = processes.value.filter(process => process.id !== id)
+    for (const process of processes.value) {
+      process.relations = process.relations.filter(relation => relation.targetId !== id)
+    }
+    dataFlows.value = dataFlows.value.filter(flow => flow.sourceProcessId !== id && flow.targetProcessId !== id)
+    if (removed.bpmnDocumentId && !processes.value.some(process => process.bpmnDocumentId === removed.bpmnDocumentId)) {
+      bpmnDocuments.value = bpmnDocuments.value.filter(document => document.id !== removed.bpmnDocumentId)
+    }
+    markCustom()
+  }
+
   function addImportedProcesses(importedProcesses: BusinessProcess[], document?: BpmnDocument) {
-    const importedIds: string[] = []
+    // IDs vorab für alle Pools reservieren, auch für vorwärts gerichtete Verweise.
+    const reserved = new Set(processes.value.map(process => process.id))
+    const remap = new Map<string, string>()
+    for (const process of importedProcesses) {
+      const base = process.id || `imported-process-${Date.now()}`
+      let id = base
+      let suffix = 2
+      while (reserved.has(id)) id = `${base}-${suffix++}`
+      remap.set(process.id, id)
+      reserved.add(id)
+    }
+    const importedDataRelations: { process: BusinessProcess; relation: ProcessRelation }[] = []
     const documentClone = document ? JSON.parse(JSON.stringify(document)) as BpmnDocument : null
     if (documentClone) {
       let documentId = documentClone.id || `bpmn-document-${Date.now()}`
@@ -1277,39 +1367,40 @@ export function useProcessMap() {
     }
     for (const imported of importedProcesses) {
       const clone = JSON.parse(JSON.stringify(imported)) as BusinessProcess
-      const baseId = clone.id || `imported-process-${Date.now()}`
-      let id = baseId
-      let suffix = 2
-      while (processes.value.some((process) => process.id === id)) id = `${baseId}-${suffix++}`
-      clone.id = id
-      const importedDataRelations = clone.relations.filter((relation) => relation.type === 'data')
-      clone.relations = clone.relations.filter((relation) => relation.type !== 'data')
+      clone.id = remap.get(imported.id)!
+      clone.relations = clone.relations.flatMap(relation => {
+        const targetId = remap.get(relation.targetId) ?? relation.targetId
+        if (!reserved.has(targetId)) return []
+        const mapped = { ...relation, targetId }
+        if (relation.type !== 'data') return [mapped]
+        importedDataRelations.push({ process: clone, relation: mapped })
+        return []
+      })
       if (documentClone) clone.bpmnDocumentId = documentClone.id
       processes.value.push(clone)
-      for (const relation of importedDataRelations) {
-        addDataFlow({
-          label: relation.label || 'Importierter Datenfluss',
-          sourceProcessId: clone.id,
-          targetProcessId: relation.targetId,
-          sourceSystem: clone.name,
-          targetSystem: processes.value.find((process) => process.id === relation.targetId)?.name || '',
-          dataCategories: relation.label ? [relation.label] : [],
-          sensitivity: 'unclassified',
-          direction: 'internal',
-          aiRole: 'ai_output',
-          isExternal: false,
-          owner: clone.owner,
-          controlStatus: 'review_required',
-          controlNote: 'Beim BPMN-Import als Datenfluss erkannt; Klassifizierung prüfen.',
-          linkedPolicyIds: [],
-          linkedGuardrailIds: [],
-          monitoringStatus: 'not_connected'
-        })
-      }
-      importedIds.push(id)
+    }
+    for (const { process: clone, relation } of importedDataRelations) {
+      addDataFlow({
+        label: relation.label || 'Importierter Datenfluss',
+        sourceProcessId: clone.id,
+        targetProcessId: relation.targetId,
+        sourceSystem: clone.name,
+        targetSystem: processes.value.find((process) => process.id === relation.targetId)?.name || '',
+        dataCategories: relation.label ? [relation.label] : [],
+        sensitivity: 'unclassified',
+        direction: 'internal',
+        aiRole: 'ai_output',
+        isExternal: false,
+        owner: clone.owner,
+        controlStatus: 'review_required',
+        controlNote: 'Beim BPMN-Import als Datenfluss erkannt; Klassifizierung prüfen.',
+        linkedPolicyIds: [],
+        linkedGuardrailIds: [],
+        monitoringStatus: 'not_connected'
+      })
     }
     markCustom()
-    return importedIds
+    return [...remap.values()]
   }
 
   function getBpmnDocument(process: BusinessProcess | undefined) {
@@ -1342,9 +1433,14 @@ export function useProcessMap() {
       const existing = processes.value.find((process) => process.bpmnDocumentId === documentId && process.bpmnProcessRef === imported.bpmnProcessRef)
         ?? processes.value.find((process) => process.bpmnDocumentId === documentId && process.id === imported.id)
       if (!existing) continue
+      const stepIds = new Set(imported.steps.map(step => step.id))
+      for (const flow of dataFlows.value) {
+        if (flow.sourceProcessId === existing.id && flow.sourceStepId && !stepIds.has(flow.sourceStepId)) {
+          flow.sourceStepId = undefined
+        }
+      }
       existing.steps = imported.steps
       existing.connections = imported.connections
-      existing.name = imported.name || existing.name
     }
     markCustom()
   }
@@ -1360,6 +1456,7 @@ export function useProcessMap() {
     const duplicate = source.relations.find((relation) => relation.targetId === targetId && relation.type === type)
     if (duplicate) {
       duplicate.label = label || duplicate.label
+      markCustom()
       return duplicate
     }
     const relation: ProcessRelation = {
@@ -1386,6 +1483,13 @@ export function useProcessMap() {
     dataFlows,
     bpmnDocuments,
     demoPreset,
+    storageLoaded,
+    storageProblem,
+    unreadableMap,
+    bindStorage,
+    snapshot,
+    restoreSnapshot,
+    removeProcess,
     tools: aiToolCatalog,
     metrics,
     totalSteps,

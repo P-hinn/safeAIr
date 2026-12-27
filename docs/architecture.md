@@ -1,85 +1,100 @@
 # safAIr – Architektur
 
-## Prinzipien
-
-- **Ein Service pro Safety-Domäne:** PII, Guardrails, Moderation, Red Teaming und Orchestrierung sind eigenständige Services mit eigener Deploy-Einheit.
-- **Bewusst gemischter Stack:** Python für alles, was auf AI-Safety-Libraries aufsetzt (Presidio, LLM Guard, NeMo, …), Node.js/TypeScript für Gateway und Frontend.
-- **Gateway als einziger Eintrittspunkt:** Das Frontend spricht ausschließlich mit dem Gateway. Die internen Services haben keine eigene Authentifizierung und sind nur im internen Netz erreichbar (in Docker Compose zusätzlich auf `127.0.0.1` gemappt, nur für lokales Debugging).
-- **Versionierte Service-APIs** (`/v1/...`), damit Services unabhängig weiterentwickelt werden können.
-- **Engine-Abstraktion:** Jede Analyse-Domäne definiert ein gemeinsames Interface. Konkrete Engines werden per Request (`engine`) gewählt und melden über `GET /v1/engines` ihren Status (`ready`, `not_installed`, `not_configured`).
-
-## Request-Fluss
+## Anfrageweg
 
 ```text
-Browser ──► Web-App (Nuxt, Login + Session-Cookie)
+Browser ──► Web-App (Nuxt, Login, Session-Cookie)
    │
    └──────► Gateway (Fastify)
-              ├─ Session prüfen (HMAC-signiertes Cookie, geteilt mit der Web-App)
-              ├─ /api/<service>/*  ──► Reverse Proxy zum jeweiligen Service
-              ├─ /health           ──► aggregierter Health Check
-              ├─ /monitoring       ──► Snapshot aus periodischen Checks
-              └─ /docs, /openapi.json
+              ├─ Session prüfen
+              ├─ /api/<service>/*  ──► jeweiliger Fachdienst
+              ├─ /health           ──► aggregierter Status der Dienste
+              ├─ /api/monitoring   ──► Messwerte und Konfiguration
+              └─ /docs/, /openapi.json
 ```
 
-## Komponenten
+Die Web-App und das Gateway verwenden dieselben Variablen `SITE_PASSWORD` und `SESSION_SECRET`. Die Web-App sendet ohne gültige Sitzung bei HTML-Anfragen eine Weiterleitung zur Anmeldung und erhält dabei lokale Zielpfade inklusive Query-Parametern. Das Gateway meldet `401` bei fehlender oder abgelaufener Sitzung und `503` bei unvollständiger Konfiguration. Die Container prüfen ihre Startbereitschaft über `/__health` und `/ready`.
 
-### apps/web (Nuxt 4)
+Der Browser verwendet `NUXT_PUBLIC_API_BASE` für Gateway-Anfragen. Bei getrennten Ports muss die Web-Origin in `CORS_ORIGINS` stehen. Der Hostname muss zum Cookie passen. Der Proxy entfernt Cookie und Authorization-Header vor der Weiterleitung. Die fünf Python-Dienste haben keine eigene Anmeldung. In Compose sind ihre Debug-Ports an `127.0.0.1` gebunden.
 
-- Seiten: Management-Dashboard, Prozesslandkarte, Monitoring, Policies, AI-Tool-Katalog, Playground, PII, Guardrails, Moderation, Red Teaming.
-- **Prozesslandkarte:** Prozesse nach Bereichen und Ebenen (Vue Flow + ELK-Layout), BPMN-2.0-Editor auf Basis von bpmn-js mit eigenem Moddle-Schema für Governance-Metadaten (AI-Einsatz, Datenflüsse, Risiken). Import/Export von BPMN-XML, Persistenz im `localStorage` des Browsers.
-- **Zugangsschutz:** Server-Middleware leitet ohne gültige Session auf `/login` um. Login mit Rate Limit pro Client, Session als HMAC-signiertes Cookie (`SESSION_SECRET`), `HttpOnly`, `SameSite=Strict`.
-- Spricht das Gateway über `NUXT_PUBLIC_API_BASE` an.
+## Web-App und Prozessdaten
 
-### services/gateway (Fastify)
+Nuxt 4 und Vue 3 stellen die Arbeitsoberfläche bereit. Die Schriften werden mit der App ausgeliefert. Die grafische Prozesslandschaft verwendet `@xyflow/vue`. Der Workflow-Designer bearbeitet BPMN 2.0 mit `bpmn-js`, ergänzt Governance-Attribute über das eigene Moddle-Schema und lädt ELK beim Aufräumen eines Diagramms. Ein lokaler Web Worker berechnet das Layout des ausgewählten Prozesses aus IDs, Maßen und Verbindungen. Parallele Schritte erhalten Platz in ihrer Bahn. Bei einem Konflikt mit einem anderen Pool bleibt das Diagramm unverändert. Senkrechte und verschachtelte Bahnen ordnest du direkt im Designer an. Das automatische Layout lässt sich bis zur nächsten Änderung rückgängig machen.
 
-- Reverse Proxy: `/api/pii`, `/api/guardrails`, `/api/moderation`, `/api/redteam`, `/api/orchestrator` → jeweiliger Service (Registrierung in [`src/config.ts`](../services/gateway/src/config.ts)).
-- Prüft dieselbe Session wie die Web-App; ohne konfigurierten Zugangsschutz antwortet es mit `503`.
-- `/health` aggregiert die Health-Endpoints aller Services, `/ready` ist ein minimaler, öffentlicher Check für die Deployment-Plattform.
-- `/monitoring` liefert Verfügbarkeit, Latenzen, Verlauf und das AI-Inventar (Engines, Provider, Tools) aus periodischen Checks.
-- OpenAPI-3-Spezifikation und Swagger UI unter `/openapi.json` und `/docs`.
+| Daten | Ablage und Lebensdauer |
+|---|---|
+| Prozesse, Schritte, Verbindungen, Datenflüsse, BPMN-XML | Browserprofil und Origin in `safair-process-map-v5`. Die Abmeldung löscht diese Daten nicht. |
+| Policy-Definitionen | SQLite in `DATA_DIR/safair.db`. In Compose liegt die Datei im Volume `safair-data`. |
+| Testeingaben und Chat | Arbeitsspeicher der Seite. Das Absenden übermittelt Inhalte an die gewählten Dienste. |
+| Monitoring-Messwerte | Laufzeit des Gateway-Prozesses, maximal 60 Messungen je Endpunkt |
+| Prüfläufe | Jobliste im Speicher des Red-Teaming-Dienstes, begrenzte Logauszüge |
 
-### services/pii-service (FastAPI)
+Ein zentraler Watcher lädt die Karte vor dem ersten Speichern. Bei fehlerhaften Daten bleiben die Originaldaten erhalten und können zur Reparatur heruntergeladen werden. Wenn ein anderer Tab die Karte ändert, pausiert die automatische Speicherung. Dann die Arbeit im aktuellen Tab sichern, die Seite neu laden und die Stände prüfen. Es gibt keine automatische Zusammenführung. Bei erschöpftem Speicher bleiben Änderungen bis zum Verlassen der Seite im Arbeitsspeicher.
 
-- `POST /v1/analyze` erkennt PII (Name, E-Mail, Telefon, IBAN, …), `POST /v1/anonymize` ersetzt sie durch Platzhalter.
-- Engines: `presidio` (Default, spaCy-Modelle für de/en im Image), `scrubadub`, `gcp-dlp`, `aws-comprehend`.
+### Import und Export
 
-### services/guardrails-service (FastAPI)
+- **JSON-Sicherung** enthält alle lokalen Prozesse, Referenzen, Datenflüsse und BPMN-Dokumente. Vor dem Ersetzen prüft die Web-App Formatversion, Pflichtfelder, eindeutige IDs, Verweise und die enthaltenen XML-Dokumente. Die Wiederherstellung ersetzt nach Bestätigung die gesamte aktuelle Karte.
+- **BPMN-Export** dient dem Modellaustausch. In der Prozesslandschaft erzeugt safAIr ein Gesamtdiagramm aus den erfassten Prozessen. Im Designer exportiert es das zugehörige Dokument einschließlich weiterer Pools im selben Dokument. Die JSON-Sicherung erhält zusätzlich das vollständige Datenflussregister.
+- **Zuordnungen** verweisen per ID auf Policies und Prüfdienste. Sie dokumentieren geplante Kontrollen. Ob die Dienste tatsächlich aktiv sind, zeigt der Katalog. Beim Umzug in eine andere Installation müssen die Policy-IDs dort verfügbar sein.
+- **Policy-Vorlagen** enthalten Name und Konfiguration einschließlich Anbieter und Modell. Die Oberfläche akzeptiert Dateien im Format `safair-policy`, Version 1, bis 64 KB. Dateien enthalten keine serverseitige Policy-ID oder Versionsnummer. Ein Import legt erst beim Speichern eine neue Policy an.
 
-- `POST /v1/scan/prompt` prüft Eingaben (Prompt Injection, Jailbreaks, Secrets, …), `POST /v1/scan/output` prüft Modellantworten.
-- Engines: `heuristic` (Default, regelbasiert, ohne Abhängigkeiten), `llm-guard`, `nemo-guardrails`, `lakera`; `guardrails-ai` und `openai-guardrails` sind als Platzhalter vorbereitet.
+### Kennzahlen und Aufgaben
 
-### services/moderation-service (FastAPI)
+Die Berechnung verwendet BPMN-Aktivitäten. Start- und Endereignisse und Gateways zählen nicht als Aktivitäten. Der Automatisierungsgrad umfasst regelbasierte und KI-gestützte Aktivitäten. Der KI-Anteil zählt assistierte und autonome KI. Beide beziehen sich auf alle Aktivitäten. Das Automatisierungspotenzial bezieht sich auf manuelle Aktivitäten.
 
-- `POST /v1/moderate` klassifiziert Inhalte mit Llama Guard 3 über eine Ollama-Instanz (`OLLAMA_URL`) nach den MLCommons-Gefahrenkategorien.
+Der Governance Score misst den Anteil der Aktivitäten mit Verantwortung und Kontrollmaßnahme. Bei hohem Risiko ist zusätzlich eine manuelle Freigabe erforderlich. Offene Punkte berücksichtigen darüber hinaus Datenflüsse, unklassifizierte Übergaben und Pilotwerkzeuge in risikoreichen Schritten. Mehrere Gründe für einen Datenfluss erscheinen in einem Eintrag. Der CSV-Export enthält alle aktuell gefilterten Aufgaben mit den zugehörigen IDs, auch bei eingeklappter Liste.
 
-### services/redteam-service (FastAPI + Node.js)
+## Gateway und Monitoring
 
-- Startet Promptfoo- und Garak-Läufe als Hintergrundprozesse und stellt Status und Log bereit.
-- Es sind ausschließlich vordefinierte Presets erlaubt (`GET /v1/presets`). Freie CLI-Argumente würden über Tool-Features wie Promptfoo-`exec:`-Provider beliebige Befehle ermöglichen.
-- Begrenzung auf zwei parallele Läufe, ältere Jobs werden automatisch aufgeräumt.
+Die [Dienstkonfiguration](../services/gateway/src/config.ts) ordnet die API-Präfixe den internen Diensten zu. Die [OpenAPI-Spezifikation](../services/gateway/src/openapi.ts) beschreibt die öffentlichen Routen. Neue Dienste benötigen außerdem Einträge in Compose, dem Deployment und den Monitoring-Prüfungen.
 
-### services/orchestrator (FastAPI + SQLite)
+- `GET /health` fragt die Health-Endpunkte parallel ab und prüft das Statusfeld.
+- `GET /api/monitoring` liefert Messwerte, Antwortzeiten und den Status von Prüfdiensten, Tools und Modellen. `POST /api/monitoring/refresh` fordert eine neue Messung an. Gleichzeitige Aufrufe teilen sich die laufende Messung.
+- Das Gateway misst alle 30 Sekunden. Während der Browser-Tab sichtbar ist, aktualisiert sich die Ansicht ebenfalls alle 30 Sekunden. Bei Fehlern bleibt der letzte erfolgreiche Stand mit Warnung sichtbar.
+- Die Zeitleiste fasst die letzten 30 Health-Messungen zusammen. Optionale, nicht installierte oder nicht konfigurierte Komponenten werden separat ausgewiesen. Die manuell gepflegten Datenflüsse stammen aus der lokalen Prozesskarte und gehen nicht in die gemessene Verfügbarkeit ein.
+- Unter `/monitoring` liegt die Nuxt-Seite. Wenn das Gateway direkt aufgerufen wird, bleiben seine älteren Pfade `/monitoring` und `/monitoring/refresh` als Aliase verfügbar.
 
-- **Policies:** Konfiguration der Pipeline-Schritte, gespeichert in SQLite (`DATA_DIR`). Eingebaute Policies (Standard, Strikt, …) sind schreibgeschützt.
-- **Safety-Pipeline** (`POST /v1/chat`):
+## Orchestrator und Policies
 
-  ```text
-  Verlauf prüfen → PII (Prompt) → Guardrails (Prompt) → Moderation (Prompt)
-        → LLM (Ollama · OpenAI · Anthropic)
-        → Guardrails (Output) → Moderation (Output) → PII (Output)
-  ```
+Die eingebauten Policies sind schreibgeschützt. Benutzer können sie kopieren oder eigene Policies anlegen. Der Orchestrator validiert die Konfiguration beim Speichern und vor der Ausführung. Änderungen und Löschungen betreffen alle Benutzer derselben Installation.
 
-  Jeder Schritt kann pro Policy aktiviert, auf *warnen* oder *blockieren* gestellt werden. `fail_closed` legt fest, ob ein ausgefallener Service die Anfrage blockiert. Die Antwort enthält einen vollständigen Trace mit Status und Dauer pro Schritt.
-- **Prozessgenerierung:** `POST /v1/processes/generate` erzeugt aus einer Beschreibung per OpenAI Structured Output einen BPMN-Entwurf, validiert den Graphen und lässt ihn bei Fehlern einmal reparieren. `POST /v1/audio/transcriptions` transkribiert Spracheingaben dafür.
+Beim Start ergänzt der Orchestrator in bestehenden SQLite-Datenbanken einmalig die Spalte `revision`. Bestehende Einträge beginnen bei Version 1. Die Web-App sendet die gelesene Version beim Ändern und Löschen mit. SQLite prüft sie als Teil des Schreibvorgangs. Die Versionsprüfung ist für bestehende API-Clients optional. Bei abweichenden Versionen antwortet die API mit HTTP 409 und `policy_conflict`. Bei Chat und Vorschau prüft der Orchestrator die Version vor dem ersten Prüfdienstaufruf.
 
-## Konventionen
+```text
+Verlauf prüfen → PII → Guardrails → Moderation
+               → Chatmodell oder Beispielantwort
+               → Guardrails → Moderation → PII
+```
 
-- Jeder Service: `GET /health` → `{ "status": "ok", "service": "<name>" }`.
-- Fehlerformat der Services: `{ "detail": { "error": { "code": string, "message": string } } }`.
-- Neue Services werden in `docker-compose.yml`, `.do/app.yaml`, im Gateway (`src/config.ts`) und in der OpenAPI-Spezifikation (`src/openapi.ts`) registriert.
+`POST /v1/policies/preview` nutzt dieselben Prüfschritte wie `POST /v1/chat`. Die Vorschau überspringt das Chatmodell. Sie übernimmt entweder eine gespeicherte Policy oder einen validierten Entwurf in `config`. Der Entwurf wird nicht in die gemeinsame Datenbank geschrieben. Ohne `sample_reply` entfallen die Ausgabeprüfungen. Auch bei einer Vorschau können konfigurierte Prüfdienste Netzwerkanfragen auslösen.
+
+| Eingebaute Policy | Eingabe | Antwort | Ausfall eines Prüfdienstes |
+|---|---|---|---|
+| `standard` | PII maskieren, bei Guardrail- oder Moderationsverstoß blockieren | Bei Guardrail-Verstoß warnen | Fortsetzen mit Fehlerhinweis |
+| `strikt` | Wie Standard | Guardrails und Moderation blockieren, PII maskieren | Blockieren |
+| `nur-pii` | PII maskieren | Keine Prüfung | Fortsetzen mit Fehlerhinweis |
+| `passthrough` | Keine Prüfung | Keine Prüfung | Keine Prüfdienste aktiv |
+
+Bei `fail_closed=false` kann eine Nachricht nach einem Prüffehler unverändert weitergegeben werden. Nur ein erfolgreicher Prüfschritt zählt als bestanden. Die Oberfläche unterscheidet Fehler, Warnungen, übersprungene Schritte und Blockierungen. Der Prüfverlauf enthält ausgewählte Metadaten. Die API-Ergebnisfelder `processed_prompt` und `reply` können weiterhin Nutzinhalte enthalten.
+
+Der Chat übernimmt die letzten vollständigen, freigegebenen Paare aus bearbeiteter Eingabe und Antwort, höchstens 50 Nachrichten mit zusammen 100.000 Zeichen einschließlich Trennzeichen. Der Orchestrator prüft die übermittelten Nachrichten beider Rollen gemäß den Eingaberegeln. Bei einem Wechsel von Policy, Anbieter oder Modell beginnt ein neuer Verlauf.
+
+Für OpenAI-Chat und Prozessentwürfe setzt der Adapter `store: false`. Die [Aufbewahrungsregeln des Anbieters](https://developers.openai.com/api/docs/guides/your-data/) sind zusätzlich zu beachten. Der Prozessentwurf nutzt das konfigurierbare `OPENAI_PROCESS_MODEL` mit [strukturierter Ausgabe](https://developers.openai.com/api/docs/guides/structured-outputs). Der Orchestrator prüft Referenzen, Eindeutigkeit und Erreichbarkeit des Prozessgraphen. Bei einem ungültigen Graphen gibt es einen Korrekturversuch. Sprachnotizen werden separat über `POST /v1/audio/transcriptions` verarbeitet. Beide Funktionen übertragen Inhalte direkt an den Anbieter und laufen außerhalb der Chat-Policy.
+
+## Fachdienste
+
+| Dienst | Aufgabe |
+|---|---|
+| `pii-service` | Erkennt und maskiert personenbezogene Daten mit Presidio, Scrubadub oder einem aktivierten Cloud-Adapter. Beide direkten PII-Endpunkte liefern auch die Originalfundstellen. |
+| `guardrails-service` | Prüft Eingaben und Modellantworten. Die lokale Heuristik gibt Regeln und Positionen erkannter Geheimnisse aus. |
+| `moderation-service` | Klassifiziert Inhalte über Llama Guard in Ollama. Ohne `OLLAMA_URL` meldet der Dienst die fehlende Konfiguration. |
+| `redteam-service` | Verwaltet Prüfläufe aus festen Vorlagen mit höchstens zwei gleichzeitigen Jobs und begrenztem Logauszug. |
+
+Die [Tool-Matrix](tools.md) beschreibt verfügbare und optionale Adapter. Die Fachdienste melden ihre Erreichbarkeit über `GET /health`. Der jeweilige Katalog liefert den Konfigurationsstatus der einzelnen Engines.
 
 ## Bekannte Grenzen
 
-- Der Zugangsschutz ist ein gemeinsames Passwort ohne Benutzerverwaltung. Sessions sind zustandslos und laufen nach 12 Stunden ab, Logout löscht nur das Cookie.
-- Red-Team-Jobs und Monitoring-Verlauf liegen im Speicher und gehen bei einem Neustart verloren.
-- SQLite ist auf ephemeren Dateisystemen (z. B. App Platform) nicht persistent und müsste in Produktion durch eine verwaltete Datenbank ersetzt werden.
+- Das Passwort ist für alle Nutzer gleich. Es gibt keine getrennten Rollen. Sitzungen laufen nach zwölf Stunden ab. Die Abmeldung löscht das lokale Cookie.
+- Der lokale Kartenspeicher ermöglicht keine gleichzeitige Bearbeitung durch ein Team. Vor einem Browserwechsel oder dem Löschen von Website-Daten eine JSON-Sicherung anlegen.
+- Bei einem Neustart gehen die Jobliste und der Monitoring-Verlauf verloren. Für dauerhafte Policies benötigt SQLite ein persistentes Dateisystem. Auf flüchtigen Deployment-Dateisystemen muss die Datenhaltung separat gelöst werden.
+- Ein erreichbarer Dienst oder ein konfigurierter Schlüssel garantiert keine erfolgreiche Modellantwort. Bei externen Engines gelten zusätzlich deren Eingabegrenzen und Datenschutzbedingungen.

@@ -52,21 +52,27 @@ class GcpDlpEngine:
         response = client.inspect_content(
             request={
                 "parent": parent,
-                "inspect_config": {"include_quote": True},
+                "inspect_config": {"include_quote": False},
                 "item": {"value": text},
             }
         )
+        if response.result.findings_truncated:
+            raise ValueError("Die PII-Analyse war unvollständig.")
         findings = []
         for f in response.result.findings:
-            quote = f.quote or ""
-            start = text.find(quote) if quote else 0
+            # DLP liefert Unicode-Codepoints, genau wie Python-Strings.
+            # Eine Suche nach dem Fundtext würde immer das erste Vorkommen ersetzen.
+            location = f.location.codepoint_range
+            start, end = int(location.start), int(location.end)
+            if not 0 <= start < end <= len(text):
+                raise ValueError("Ungültige Position in der DLP-Antwort.")
             findings.append(
                 PiiFinding(
                     entity_type=f.info_type.name,
-                    start=max(start, 0),
-                    end=max(start, 0) + len(quote),
+                    start=start,
+                    end=end,
                     score=round({0: 0.0, 1: 0.2, 2: 0.4, 3: 0.6, 4: 0.8, 5: 1.0}.get(int(f.likelihood), 0.5), 3),
-                    text=quote,
+                    text=text[start:end],
                 )
             )
         return findings

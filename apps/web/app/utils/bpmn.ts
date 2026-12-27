@@ -20,7 +20,7 @@ export interface BpmnImportResult {
   document: BpmnDocument
 }
 
-const nodeNames = new Set([
+export const nodeNames = new Set([
   'startEvent',
   'endEvent',
   'task',
@@ -35,12 +35,12 @@ const nodeNames = new Set([
   'inclusiveGateway',
   'parallelGateway',
   'complexGateway',
-  'eventBasedGateway'
-  , 'intermediateCatchEvent'
-  , 'intermediateThrowEvent'
-  , 'boundaryEvent'
-  , 'subProcess'
-  , 'callActivity'
+  'eventBasedGateway',
+  'intermediateCatchEvent',
+  'intermediateThrowEvent',
+  'boundaryEvent',
+  'subProcess',
+  'callActivity'
 ])
 
 function localName(element: Element): string {
@@ -48,11 +48,11 @@ function localName(element: Element): string {
   return name.includes(':') ? name.split(':').at(-1) ?? name : name
 }
 
-function elementsByLocalName(root: ParentNode, name: string): Element[] {
+export function elementsByLocalName(root: ParentNode, name: string): Element[] {
   return Array.from(root.querySelectorAll('*')).filter((element) => localName(element) === name)
 }
 
-function directChildren(root: Element, name?: string): Element[] {
+export function directChildren(root: Element, name?: string): Element[] {
   return Array.from(root.children).filter((element) => !name || localName(element) === name)
 }
 
@@ -63,7 +63,8 @@ function customAttribute(element: Element, name: string): string {
 }
 
 function documentation(element: Element): string {
-  return directChildren(element, 'documentation')[0]?.textContent?.trim() ?? ''
+  // Der Designer synchronisiert bei jedem Tastendruck, auch nach einem Leerzeichen.
+  return directChildren(element, 'documentation')[0]?.textContent ?? ''
 }
 
 function validStatus(value: string): ProcessStatus {
@@ -113,7 +114,8 @@ function defaultRisk(type: WorkflowNodeType): RiskLevel {
   return type === 'decision' || type === 'approval' ? 'high' : type === 'ai' ? 'medium' : 'low'
 }
 
-function parseNumber(value: string, fallback: number) {
+export function parseNumber(value: string | null, fallback: number) {
+  if (!value?.trim()) return fallback
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : fallback
 }
@@ -146,7 +148,7 @@ function laneMap(processElement: Element) {
 
 function connectionCondition(element: Element): WorkflowConnection['condition'] {
   const explicit = customAttribute(element, 'condition')
-  if (explicit === 'yes' || explicit === 'no' || explicit === 'fallback') return explicit
+  if (explicit === 'always' || explicit === 'yes' || explicit === 'no' || explicit === 'fallback') return explicit
   const label = (element.getAttribute('name') ?? '').toLowerCase()
   if (/\b(ja|yes|approved|freigegeben)\b/.test(label)) return 'yes'
   if (/\b(nein|no|rejected|abgelehnt)\b/.test(label)) return 'no'
@@ -178,13 +180,20 @@ function processRelations(element: Element): ProcessRelation[] {
   }
 }
 
-export function parseBpmn(xml: string): BpmnImportResult {
+export function parseBpmn(xml: string, { allowEmpty = false } = {}): BpmnImportResult {
   if (typeof DOMParser === 'undefined') throw new Error('BPMN-Import ist nur im Browser verfügbar.')
+  if (/<!DOCTYPE/i.test(xml)) throw new Error('BPMN mit DOCTYPE wird nicht unterstützt.')
   const document = new DOMParser().parseFromString(xml, 'application/xml')
   if (elementsByLocalName(document, 'parsererror').length) {
     throw new Error('Die Datei enthält kein gültiges XML.')
   }
 
+  const ids = new Set<string>()
+  for (const element of Array.from(document.querySelectorAll('[id]'))) {
+    const id = element.getAttribute('id')!
+    if (!id.trim() || ids.has(id)) throw new Error('Alle BPMN-Elemente benötigen eindeutige IDs.')
+    ids.add(id)
+  }
   const positions = positionMap(document)
   const warnings: string[] = []
   const processes: BusinessProcess[] = []
@@ -193,7 +202,7 @@ export function parseBpmn(xml: string): BpmnImportResult {
     const rawProcessId = processElement.getAttribute('id') || `imported-process-${processIndex + 1}`
     const flowElements = directChildren(processElement).filter((element) => nodeNames.has(localName(element)))
     const lanes = laneMap(processElement)
-    if (!flowElements.length) {
+    if (!flowElements.length && !allowEmpty) {
       warnings.push(`${processElement.getAttribute('name') || rawProcessId}: keine unterstützten BPMN-Aktivitäten gefunden.`)
       continue
     }
@@ -207,21 +216,21 @@ export function parseBpmn(xml: string): BpmnImportResult {
       const importedPosition = positions.get(id)
       return {
         id,
-        title: element.getAttribute('name') || `Prozessschritt ${index + 1}`,
-        description: documentation(element) || 'Aus BPMN importierter Prozessschritt.',
-        owner: customAttribute(element, 'owner') || 'Noch nicht zugewiesen',
+        title: element.getAttribute('name') ?? `Prozessschritt ${index + 1}`,
+        description: documentation(element),
+        owner: customAttribute(element, 'owner'),
         department: customAttribute(element, 'department') || lanes.get(id) || 'Fachbereich',
         risk: validRisk(customAttribute(element, 'risk'), defaultRisk(type)),
         toolIds,
-        humanApproval: customAttribute(element, 'humanApproval') === 'true' || type === 'approval',
-        control: customAttribute(element, 'control') || 'Kontrollmaßnahme nach Import prüfen.',
+        humanApproval: customAttribute(element, 'humanApproval') === 'true',
+        control: customAttribute(element, 'control'),
         workflowType: type,
         bpmnElementType: nativeType,
         executionMode: mode,
         automationPotential: automationPotential(element, mode),
         position: importedPosition ?? {
-          x: 80 + (index % 4) * 280,
-          y: 120 + Math.floor(index / 4) * 220
+          x: 100 + index * 260,
+          y: 120
         }
       }
     })
@@ -245,11 +254,11 @@ export function parseBpmn(xml: string): BpmnImportResult {
     processes.push({
       id: rawProcessId,
       name: processElement.getAttribute('name') || `Importierter Prozess ${processIndex + 1}`,
-      description: documentation(processElement) || 'Aus einer BPMN-2.0-Datei importierter Geschäftsprozess.',
-      owner: customAttribute(processElement, 'owner') || 'Noch nicht zugewiesen',
+      description: documentation(processElement),
+      owner: customAttribute(processElement, 'owner'),
       status: validStatus(customAttribute(processElement, 'status')),
       maturity: Math.min(100, Math.max(0, Math.round(parseNumber(customAttribute(processElement, 'maturity'), 30)))),
-      volume: customAttribute(processElement, 'volume') || 'Volumen noch offen',
+      volume: customAttribute(processElement, 'volume'),
       landscapeLayer: validLayer(customAttribute(processElement, 'landscapeLayer')),
       domain: customAttribute(processElement, 'domain') || 'Importierte Prozesse',
       relations: processRelations(processElement),
@@ -309,6 +318,63 @@ function nodeDimensions(type: WorkflowNodeType, nativeType?: string) {
   return { width: 180, height: 86 }
 }
 
+export type Bounds = { x: number; y: number; width: number; height: number }
+
+// Pro Spalte nur parallele Knoten stapeln. Vor und nach einer Verzweigung
+// bleiben die Aktivitäten in der Bahn zentriert.
+export function arrangeLane(boxes: Bounds[], top: number, minHeight: number) {
+  const stacks: { boxes: Bounds[]; right: number; height: number }[] = []
+  const gap = 58
+  for (const box of boxes.sort((a, b) => a.x - b.x)) {
+    let stack = stacks.at(-1)
+    if (!stack || box.x >= stack.right + 8) {
+      stack = { boxes: [], right: box.x, height: 0 }
+      stacks.push(stack)
+    }
+    stack.right = Math.max(stack.right, box.x + box.width)
+    stack.height += box.height + (stack.boxes.length ? gap : 0)
+    stack.boxes.push(box)
+  }
+  const height = Math.max(minHeight, ...stacks.map(stack => stack.height + 80))
+  for (const stack of stacks) {
+    let y = top + (height - stack.height) / 2
+    for (const box of stack.boxes.sort((a, b) => a.y - b.y)) {
+      box.y = Math.round(y)
+      y += box.height + gap
+    }
+  }
+  return height
+}
+
+// Nur für neue Diagramme und explizites Aufräumen. Beim Import bleibt das Original erhalten.
+export function sequencePath(source: Bounds, target: Bounds): [number, number][] {
+  const sx = source.x + source.width / 2
+  const sy = source.y + source.height / 2
+  const tx = target.x + target.width / 2
+  const ty = target.y + target.height / 2
+  const right = source.x + source.width
+  const bottom = source.y + source.height
+  if (source === target) {
+    return [[right, sy], [right + 30, sy], [right + 30, bottom + 26], [sx, bottom + 26], [sx, bottom]]
+  }
+  if (right < target.x) {
+    const mid = (right + target.x) / 2
+    return sy === ty
+      ? [[right, sy], [target.x, ty]]
+      : [[right, sy], [mid, sy], [mid, ty], [target.x, ty]]
+  }
+  if (Math.abs(sx - tx) < (source.width + target.width) / 2) {
+    const from = ty > sy ? bottom : source.y
+    const to = ty > sy ? target.y : target.y + target.height
+    const mid = (from + to) / 2
+    return sx === tx ? [[sx, from], [tx, to]] : [[sx, from], [sx, mid], [tx, mid], [tx, to]]
+  }
+  // Rücksprung unter den Aktivitäten führen, nicht durch die Beschriftung.
+  const targetBottom = target.y + target.height
+  const bend = Math.max(bottom, targetBottom) + 26
+  return [[sx, bottom], [sx, bend], [tx, bend], [tx, targetBottom]]
+}
+
 export function createBpmn(processes: BusinessProcess[]): string {
   if (!processes.length) throw new Error('Keine Prozesse zum Exportieren vorhanden.')
   const processXml: string[] = []
@@ -323,15 +389,29 @@ export function createBpmn(processes: BusinessProcess[]): string {
     return result
   }
 
+  const processIds = new Map(processes.map((process, index) => [
+    process.id, uniqueId(xmlId(process.bpmnProcessRef || process.id, `Process_${index + 1}`))
+  ]))
   for (const [processIndex, process] of processes.entries()) {
-    const processId = uniqueId(xmlId(process.bpmnProcessRef || process.id, `Process_${processIndex + 1}`))
+    const processId = processIds.get(process.id)!
+    const relations = process.relations.map(relation => ({ ...relation, targetId: processIds.get(relation.targetId) ?? relation.targetId }))
     const stepIds = new Map(process.steps.map((step, index) => [step.id, uniqueId(xmlId(step.id, `Step_${index + 1}`))]))
     const edgeIds = new Map(process.connections.map((edge, index) => [edge.id, uniqueId(xmlId(edge.id, `Flow_${index + 1}`))]))
     const departments = [...new Set(process.steps.map((step) => step.department || 'Fachbereich'))]
     const laneIds = new Map(departments.map((department, index) => [department, uniqueId(xmlId(`${processId}_Lane_${department}`, `Lane_${index + 1}`))]))
-    const exportedPosition = (step: ProcessStep) => ({
-      x: step.position.x,
-      y: departments.length > 1 ? 120 + Math.max(0, departments.indexOf(step.department || 'Fachbereich')) * 180 : step.position.y
+    const positions = new Map(process.steps.map(step => [
+      step.id, { ...nodeDimensions(step.workflowType, step.bpmnElementType), ...step.position }
+    ]))
+    let top = 70
+    const lanes = departments.map(department => {
+      const boxes = process.steps.filter(step => (step.department || 'Fachbereich') === department)
+        .map(step => positions.get(step.id)!)
+      const y = departments.length > 1 ? top : Math.min(top, ...boxes.map(box => box.y - 36))
+      const height = departments.length > 1
+        ? arrangeLane(boxes, y, 180)
+        : Math.max(180, ...boxes.map(box => box.y + box.height + 40 - y))
+      top = y + height
+      return { department, y, height }
     })
     const laneDefinitions = departments.map((department) => [
       `      <bpmn:lane id="${escapeXml(laneIds.get(department))}" name="${escapeXml(department)}">`,
@@ -375,7 +455,7 @@ export function createBpmn(processes: BusinessProcess[]): string {
     })
 
     processXml.push([
-      `  <bpmn:process id="${escapeXml(processId)}" name="${escapeXml(process.name)}" isExecutable="false" safair:owner="${escapeXml(process.owner)}" safair:status="${process.status}" safair:maturity="${process.maturity}" safair:volume="${escapeXml(process.volume)}" safair:landscapeLayer="${process.landscapeLayer}" safair:domain="${escapeXml(process.domain)}" safair:relations="${escapeXml(JSON.stringify(process.relations))}">`,
+      `  <bpmn:process id="${escapeXml(processId)}" name="${escapeXml(process.name)}" isExecutable="false" safair:owner="${escapeXml(process.owner)}" safair:status="${process.status}" safair:maturity="${process.maturity}" safair:volume="${escapeXml(process.volume)}" safair:landscapeLayer="${process.landscapeLayer}" safair:domain="${escapeXml(process.domain)}" safair:relations="${escapeXml(JSON.stringify(relations))}">`,
       `    <bpmn:documentation>${escapeXml(process.description)}</bpmn:documentation>`,
       `    <bpmn:laneSet id="${escapeXml(processId)}_LaneSet">`,
       ...laneDefinitions,
@@ -385,35 +465,28 @@ export function createBpmn(processes: BusinessProcess[]): string {
       '  </bpmn:process>'
     ].join('\n'))
 
-    const positions = new Map(process.steps.map((step) => [step.id, exportedPosition(step)]))
-    const diagramRight = Math.max(...process.steps.map((step) => exportedPosition(step).x + nodeDimensions(step.workflowType, step.bpmnElementType).width), 900) + 100
-    const laneShapes = departments.map((department, laneIndex) => [
+    const diagramRight = Math.max(...Array.from(positions.values(), position => position.x + position.width), 600) + 70
+    const laneShapes = lanes.map(({ department, y, height }) => [
       `      <bpmndi:BPMNShape id="${escapeXml(laneIds.get(department))}_di" bpmnElement="${escapeXml(laneIds.get(department))}" isHorizontal="true">`,
-      `        <dc:Bounds x="30" y="${departments.length > 1 ? 70 + laneIndex * 180 : 70}" width="${Math.max(1000, diagramRight)}" height="180" />`,
+      `        <dc:Bounds x="30" y="${y}" width="${diagramRight - 30}" height="${height}" />`,
       '      </bpmndi:BPMNShape>'
     ].join('\n'))
     const shapes = process.steps.map((step) => {
-      const dimensions = nodeDimensions(step.workflowType, step.bpmnElementType)
       const position = positions.get(step.id)!
       return [
         `      <bpmndi:BPMNShape id="${escapeXml(stepIds.get(step.id))}_di" bpmnElement="${escapeXml(stepIds.get(step.id))}">`,
-        `        <dc:Bounds x="${Math.round(position.x)}" y="${Math.round(position.y)}" width="${dimensions.width}" height="${dimensions.height}" />`,
+        `        <dc:Bounds x="${Math.round(position.x)}" y="${Math.round(position.y)}" width="${position.width}" height="${position.height}" />`,
         '      </bpmndi:BPMNShape>'
       ].join('\n')
     })
 
     const edges = process.connections.flatMap((edge) => {
-      const source = process.steps.find((step) => step.id === edge.source)
-      const target = process.steps.find((step) => step.id === edge.target)
+      const source = positions.get(edge.source)
+      const target = positions.get(edge.target)
       if (!source || !target) return []
-      const sourceSize = nodeDimensions(source.workflowType, source.bpmnElementType)
-      const targetSize = nodeDimensions(target.workflowType, target.bpmnElementType)
-      const sourcePosition = positions.get(source.id)!
-      const targetPosition = positions.get(target.id)!
       return [[
         `      <bpmndi:BPMNEdge id="${escapeXml(edgeIds.get(edge.id))}_di" bpmnElement="${escapeXml(edgeIds.get(edge.id))}">`,
-        `        <di:waypoint x="${Math.round(sourcePosition.x + sourceSize.width)}" y="${Math.round(sourcePosition.y + sourceSize.height / 2)}" />`,
-        `        <di:waypoint x="${Math.round(targetPosition.x)}" y="${Math.round(targetPosition.y + targetSize.height / 2)}" />`,
+        ...sequencePath(source, target).map(([x, y]) => `        <di:waypoint x="${Math.round(x)}" y="${Math.round(y)}" />`),
         '      </bpmndi:BPMNEdge>'
       ].join('\n')]
     })
@@ -437,4 +510,75 @@ export function createBpmn(processes: BusinessProcess[]): string {
     '</bpmn:definitions>',
     ''
   ].join('\n')
+}
+
+// Aktualisiert die Kopfdaten, ohne Pools, Erweiterungen oder Wegpunkte aus Fremdsystemen neu aufzubauen.
+export function exportBpmnDocument(xml: string, processes: BusinessProcess[]): string {
+  const document = new DOMParser().parseFromString(xml, 'application/xml')
+  if (elementsByLocalName(document, 'parsererror').length) throw new Error('Das BPMN-Dokument ist ungültig.')
+  const refs = new Map(processes.map(process => [process.id, process.bpmnProcessRef || process.id]))
+  for (const element of elementsByLocalName(document, 'process')) {
+    const process = processes.find(p => refs.get(p.id) === element.getAttribute('id'))
+    if (!process) continue
+    element.setAttribute('name', process.name)
+    const relations = process.relations.map(relation => ({ ...relation, targetId: refs.get(relation.targetId) ?? relation.targetId }))
+    for (const key of ['owner', 'status', 'maturity', 'volume', 'landscapeLayer', 'domain'] as const) {
+      element.setAttributeNS(SAFAIR_NS, `safair:${key}`, String(process[key]))
+    }
+    element.setAttributeNS(SAFAIR_NS, 'safair:relations', JSON.stringify(relations))
+    let description = directChildren(element, 'documentation')[0]
+    if (!description && process.description) {
+      description = document.createElementNS(element.namespaceURI, element.prefix ? `${element.prefix}:documentation` : 'documentation')
+      element.prepend(description)
+    }
+    if (description && description.textContent !== process.description) description.textContent = process.description
+  }
+  return new XMLSerializer().serializeToString(document)
+}
+
+// Ein Dokument kann je Prozess ein eigenes Diagramm oder eine gemeinsame Collaboration enthalten.
+export function processPlanes(document: XMLDocument) {
+  const planes = elementsByLocalName(document, 'BPMNPlane')
+  const byProcess = new Map(planes.map(plane => [plane.getAttribute('bpmnElement'), plane]))
+  for (const collaboration of elementsByLocalName(document, 'collaboration')) {
+    const shared = byProcess.get(collaboration.getAttribute('id'))
+    if (!shared) continue
+    for (const participant of directChildren(collaboration, 'participant')) {
+      const ref = participant.getAttribute('processRef')
+      if (ref && !byProcess.has(ref)) byProcess.set(ref, shared)
+    }
+  }
+  return byProcess
+}
+
+export function designerDiagram(xml: string, processRef?: string) {
+  const document = new DOMParser().parseFromString(xml, 'application/xml')
+  const byProcess = processPlanes(document)
+  if (!processRef && byProcess.size) return { xml, diagramId: undefined }
+  const plane = processRef ? byProcess.get(processRef) : undefined
+  if (plane) return { xml, diagramId: plane.parentElement?.getAttribute('id') || undefined }
+  // Ohne Diagram Interchange bleiben Semantik und Erweiterungen im Original erhalten.
+  // Nur die fehlenden Diagramme und Positionen werden für den Designer ergänzt.
+  const processes = parseBpmn(xml, { allowEmpty: true }).processes.filter(process => !byProcess.has(process.id))
+  if (processRef && !processes.some(process => process.id === processRef)) {
+    throw new Error('Das Dokument enthält den ausgewählten Prozess nicht.')
+  }
+  const layout = new DOMParser().parseFromString(createBpmn(processes), 'application/xml')
+  const diagrams = elementsByLocalName(layout, 'BPMNDiagram')
+  const ids = new Set(Array.from(document.querySelectorAll('[id]'), el => el.getAttribute('id')))
+  let diagramId: string | undefined
+  for (const [index, diagram] of diagrams.entries()) {
+    for (const shape of elementsByLocalName(diagram, 'BPMNShape')) {
+      if (!ids.has(shape.getAttribute('bpmnElement'))) shape.remove()
+    }
+    for (const element of [diagram, ...Array.from(diagram.querySelectorAll('[id]'))]) {
+      let id = element.getAttribute('id')!
+      while (ids.has(id)) id += '_di'
+      ids.add(id)
+      element.setAttribute('id', id)
+    }
+    if (processes[index]?.id === processRef) diagramId = diagram.getAttribute('id') || undefined
+    document.documentElement.appendChild(document.importNode(diagram, true))
+  }
+  return { xml: new XMLSerializer().serializeToString(document), diagramId }
 }

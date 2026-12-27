@@ -33,7 +33,7 @@ def _heuristic_scan(text: str, pattern_sets: list[tuple[str, list[tuple[str, re.
         for name, pattern in patterns:
             match = pattern.search(text)
             if match:
-                triggered.append({"category": category, "rule": name, "match": match.group(0)[:80]})
+                triggered.append({"category": category, "rule": name, "start": match.start(), "end": match.end()})
     risk = min(1.0, 0.5 * len(triggered)) if triggered else 0.0
     return ScanResult(valid=not triggered, risk_score=risk, triggered=triggered, engine="heuristic")
 

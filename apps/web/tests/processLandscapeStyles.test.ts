@@ -7,10 +7,8 @@ describe('ProcessLandscape library styles', () => {
     const globalStyle = source.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? ''
     const scopedStyle = source.match(/<style scoped>([\s\S]*?)<\/style>/)?.[1] ?? ''
 
-    expect(globalStyle).toContain("@import '@vue-flow/core/dist/style.css'")
-    expect(globalStyle).toContain("@import '@vue-flow/controls/dist/style.css'")
-    expect(globalStyle).toContain("@import '@vue-flow/minimap/dist/style.css'")
-    expect(scopedStyle).not.toContain('@vue-flow/core/dist/style.css')
+    expect(globalStyle).toContain("@import '@xyflow/vue/dist/style.css'")
+    expect(scopedStyle).not.toContain('@xyflow/vue/dist/style.css')
   })
 
   it('keeps connections visible while semantic zoom hides process cards', () => {

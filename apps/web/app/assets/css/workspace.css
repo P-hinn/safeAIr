@@ -1,0 +1,55 @@
+/* Gemeinsame Bedienelemente für Prüfungen, Katalog und Policy-Editor. */
+.tool-page { display: grid; min-width: 0; gap: 20px; }
+.tool-page .page-head { margin: 0; }
+.tool-page > *, .tool-page .card, .tool-grid > *, .tool-stack > * { min-width: 0; }
+.tool-page h2, .tool-page h3, .tool-page p { margin-block: 0; }
+.tool-page .page-description { margin-top: 12px; }
+.tool-page .page-kicker { margin-bottom: 10px; }
+.tool-page .card { padding: clamp(16px, 2vw, 26px); }
+.tool-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
+.tool-stack { display: flex; flex-direction: column; gap: 18px; }
+.tool-head, .tool-actions, .tool-fields { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.tool-head { justify-content: space-between; gap: 12px; }
+.tool-head > *, .tool-actions > * { min-width: 0; max-width: 100%; }
+.tool-head strong, .tool-head h2, .tool-head h3, .tool-note, .tool-code { overflow-wrap: anywhere; }
+.tool-fields { align-items: flex-end; gap: 14px; }
+.tool-field { flex: 1 1 170px; min-width: 0; max-width: 100%; display: grid; gap: 7px; color: var(--ink-soft); font-size: 13px; font-weight: 700; }
+.tool-field input:not([type=checkbox]), .tool-field select, .tool-field textarea, .tool-input {
+  width: 100%; min-width: 0; max-width: 100%; min-height: 43px; padding: 10px 12px;
+  background: var(--surface-raised); color: var(--text); font-size: 14px; font-weight: 450; line-height: 1.5;
+}
+.tool-field textarea, textarea.tool-input { min-height: 145px; line-height: 1.65; }
+.tool-field small, .tool-note { color: var(--muted); font-size: 13px; font-weight: 450; line-height: 1.55; }
+.tool-link { color: #354dcc; font-weight: 700; font-size: 13px; text-underline-offset: 3px; }
+.tool-code { white-space: pre-wrap; background: var(--surface-muted); border: 1px solid var(--border); padding: 14px; color: var(--ink); font-size: 14px; line-height: 1.65; }
+.tool-page .button, .tool-page button { min-height: 40px; }
+.tool-page input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent-dark); cursor: pointer; margin: 0; vertical-align: middle; }
+.tool-page select:disabled, .tool-page input:disabled, .tool-page textarea:disabled { background: var(--surface-muted); color: var(--muted); }
+.tool-message { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 13px 15px; border-left: 3px solid var(--blue); background: var(--accent-soft); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.tool-message--error { color: #922a2a; border-color: var(--err); background: var(--err-soft); }
+.tool-message--warn { color: #79500d; border-color: var(--warn); background: var(--warn-soft); }
+.tool-message--ok { color: #0a6b45; border-color: var(--ok); background: var(--ok-soft); }
+.tool-choice { display: inline-flex; gap: 3px; background: var(--surface-soft); border: 1px solid var(--border); padding: 4px; max-width: 100%; }
+.tool-choice button { border-radius: 0; border-color: transparent; background: transparent; color: var(--ink-soft); min-height: 36px; }
+.tool-choice button[aria-pressed=true] { color: var(--acid); background: var(--ink); }
+.tool-choice button:hover { transform: none; border-color: var(--ink); }
+.tool-empty { text-align: center; display: grid; justify-items: center; align-content: center; padding: 28px 8px; gap: 10px; }
+.tool-empty p { max-width: 42ch; }
+.tool-page details > summary { cursor: pointer; font-size: 13px; font-weight: 700; color: var(--ink-soft); line-height: 1.6; }
+.tool-page details > summary:focus-visible { outline: 3px solid var(--blue); outline-offset: 4px; }
+.tool-page details[open] > summary { margin-bottom: 12px; }
+.tool-page .result { margin-bottom: 0; overflow-wrap: anywhere; }
+@media (max-width: 1150px) and (min-width: 981px), (max-width: 820px) {
+  .tool-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .tool-page { gap: 14px; }
+  .tool-page .page-head { gap: 16px; }
+  .tool-page .page-head > .tool-actions, .tool-page .tool-choice { width: 100%; }
+  .tool-choice > * { flex: 1; padding-inline: 8px; }
+  .tool-field input:not([type=checkbox]), .tool-field select, .tool-field textarea, .tool-input { font-size: 16px; }
+}
+.tool-stack > .tool-field { flex: 0 1 auto; }
+.tool-message > * { min-width: 0; overflow-wrap: anywhere; }
+.tool-page > .page-head .tool-choice { flex-shrink: 0; }
+.tool-page button, .tool-page .button { overflow-wrap: anywhere; padding-block: 8px; }

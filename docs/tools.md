@@ -2,6 +2,8 @@
 
 Status-Legende: ✅ integriert & sofort nutzbar · 🔌 Adapter vorhanden, Aktivierung nötig · 🧩 Platzhalter (Engine registriert, Anbindung offen) · ◌ Roadmap · 📚 Doku/Referenz
 
+Im Tool-Katalog findest du die aktuellen Rückmeldungen der Dienste. **Prüfung öffnen** wählt die Engine im passenden Formular aus. **Chat öffnen** übernimmt den Anbieter in den Playground. Unter **Nur einsatzbereite Dienste** werden auch Anbieter mit manueller Modellwahl angezeigt. Eine lokale Zuordnung in der Prozesskarte aktiviert keinen Adapter.
+
 ## PII-Erkennung & Anonymisierung (`services/pii-service`, Engine-Parameter `engine`)
 
 | Tool | Engine-Name | Status | Aktivierung |
@@ -14,6 +16,10 @@ Status-Legende: ✅ integriert & sofort nutzbar · 🔌 Adapter vorhanden, Aktiv
 | [Microsoft Purview](https://www.microsoft.com/en-us/security/business/microsoft-purview) | – | ◌ | Enterprise-Governance-Suite, kein Runtime-Tool |
 | [John Snow Labs Healthcare NLP](https://www.johnsnowlabs.com/) | – | ◌ | Kommerzielle Lizenz erforderlich |
 
+Der lokale Presidio-Adapter verwendet Deutsch und Englisch, Scrubadub Englisch. Für AWS Comprehend bietet safAIr Englisch und Spanisch an. Bei Google Cloud DLP muss die referenzierte Anmeldedatei im Container lesbar sein. Die Oberfläche blendet die erkannten Originalwerte aus, bis du sie ausdrücklich anzeigst. Die direkte API liefert sie in `findings[].text` zurück.
+
+Die API gibt in `span_count` die Zahl der betroffenen Textstellen an. Erkennt ein Dienst etwa eine E-Mail-Adresse und darin zusätzlich einen Domainnamen, zählt diese Stelle einmal. Unter `findings` bleiben beide Erkennungen mit ihren jeweiligen Positionen erhalten.
+
 ## Guardrails (`services/guardrails-service`, Engine-Parameter `engine`)
 
 | Tool | Engine-Name | Status | Aktivierung |
@@ -24,6 +30,8 @@ Status-Legende: ✅ integriert & sofort nutzbar · 🔌 Adapter vorhanden, Aktiv
 | [NeMo Guardrails](https://docs.nvidia.com/nemo/guardrails/) | `nemo-guardrails` | 🔌 | `nemoguardrails` + `NEMO_CONFIG_PATH` (Colang-Config) + LLM-Key |
 | [OpenAI Guardrails](https://github.com/openai/openai-guardrails-python) | `openai-guardrails` | 🧩 | Noch anzubinden; braucht Paket + `OPENAI_API_KEY`, ⚠️ Namespace-Konflikt mit guardrails-ai |
 | [Lakera Guard](https://www.lakera.ai/) | `lakera` | 🔌 | `LAKERA_GUARD_API_KEY` in .env |
+
+NeMo ist nur für Eingaben angebunden. Bei einem Wechsel auf eine Engine ohne Ausgabeprüfung stellt das Formular auf Eingabe um. Die lokale Heuristik funktioniert ohne Modellschlüssel.
 
 ## Content-Moderation (`services/moderation-service`)
 
@@ -64,6 +72,8 @@ curl -X POST http://localhost:8080/api/redteam/v1/scans \
 | [Ollama](https://ollama.com/) | 🔌 | `OLLAMA_URL`; Standard-Policies nutzen `llama3.2` |
 | [OpenAI](https://platform.openai.com/) | 🔌 | `OPENAI_API_KEY`; zusätzlich Prozessgenerierung (`OPENAI_PROCESS_MODEL`) und Transkription (`OPENAI_TRANSCRIPTION_MODEL`) |
 | [Anthropic](https://docs.anthropic.com/) | 🔌 | `ANTHROPIC_API_KEY` |
+
+Der Playground startet mit dem Policy-Test. Für den Chat musst du einen eingerichteten Anbieter und ein Modell wählen. Bei eingeschränktem Zugriff auf den Modellkatalog kannst du die Modell-ID manuell eintragen. Im Chat führt ein Wechsel des Anbieters, des Modells oder der Policy zu einem neuen Verlauf.
 
 ## Kommerziell/Managed (Roadmap)
 

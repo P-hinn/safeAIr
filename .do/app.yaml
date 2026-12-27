@@ -19,7 +19,7 @@ alerts:
   - rule: DEPLOYMENT_LIVE
 
 # Keep browser traffic on one origin. The API-related paths retain their prefix
-# because the Fastify gateway exposes /api/*, /health and /monitoring itself.
+# because the gateway exposes /api/* and /health. /monitoring belongs to Nuxt.
 ingress:
   rules:
     - match:
@@ -31,12 +31,6 @@ ingress:
     - match:
         path:
           prefix: /health
-      component:
-        name: gateway
-        preserve_path_prefix: true
-    - match:
-        path:
-          prefix: /monitoring
       component:
         name: gateway
         preserve_path_prefix: true

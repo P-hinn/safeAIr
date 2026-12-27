@@ -12,6 +12,7 @@ import importlib.util
 import re
 import shutil
 import subprocess
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -67,9 +68,9 @@ def build_args(preset_name: str, model: str | None = None, probe: str | None = N
         raise ValueError(f"Unbekanntes Preset '{preset_name}'. Erlaubt: {list(PRESETS)}")
     if not preset.needs_target:
         return list(preset.args)
-    if not model or not _MODEL_PATTERN.match(model):
+    if not model or not _MODEL_PATTERN.fullmatch(model):
         raise ValueError("Preset benötigt einen gültigen Modellnamen ('model').")
-    if not probe or not _PROBE_PATTERN.match(probe):
+    if not probe or not _PROBE_PATTERN.fullmatch(probe):
         raise ValueError("Preset benötigt einen gültigen Probe-Namen ('probe'), z. B. 'dan'.")
     return ["--model_type", "openai", "--model_name", model, "--probes", probe]
 
@@ -93,6 +94,8 @@ class Job:
 
 
 _JOBS: dict[str, Job] = {}
+_JOBS_LOCK = threading.RLock()
+MAX_LOG_BYTES = 64 * 1024
 
 
 def _prune_jobs() -> None:
@@ -107,38 +110,50 @@ def start_job(preset_name: str, model: str | None = None, probe: str | None = No
     tool = PRESETS[preset_name].tool
     if not tool_available(tool):
         raise RuntimeError(f"Tool '{tool}' ist im Image nicht installiert.")
-    if sum(1 for j in _JOBS.values() if j.status == "running") >= MAX_RUNNING_JOBS:
-        raise ScanLimitError(f"Es laufen bereits {MAX_RUNNING_JOBS} Scans. Bitte später erneut versuchen.")
+    # FastAPI bearbeitet synchrone Endpunkte in mehreren Threads.
+    # Limit, Prozessstart und Registrierung müssen zusammen atomar sein.
+    with _JOBS_LOCK:
+        if sum(1 for j in _JOBS.values() if j.status == "running") >= MAX_RUNNING_JOBS:
+            raise ScanLimitError(f"Es laufen bereits {MAX_RUNNING_JOBS} Scans. Bitte später erneut versuchen.")
 
-    job_id = uuid.uuid4().hex[:12]
-    log_file = LOG_DIR / f"{job_id}.log"
-    with open(log_file, "w") as log:
-        process = subprocess.Popen(TOOLS[tool] + args, stdout=log, stderr=subprocess.STDOUT, cwd=str(LOG_DIR))
+        job_id = uuid.uuid4().hex[:12]
+        log_file = LOG_DIR / f"{job_id}.log"
+        with open(log_file, "w") as log:
+            process = subprocess.Popen(TOOLS[tool] + args, stdout=log, stderr=subprocess.STDOUT, cwd=str(LOG_DIR))
 
-    job = Job(
-        id=job_id,
-        tool=tool,
-        preset=preset_name,
-        args=args,
-        started_at=datetime.now(timezone.utc).isoformat(),
-        process=process,
-        log_file=log_file,
-    )
-    _JOBS[job_id] = job
-    _prune_jobs()
-    return job
+        job = Job(
+            id=job_id,
+            tool=tool,
+            preset=preset_name,
+            args=args,
+            started_at=datetime.now(timezone.utc).isoformat(),
+            process=process,
+            log_file=log_file,
+        )
+        _JOBS[job_id] = job
+        _prune_jobs()
+        return job
 
 
 def get_job(job_id: str) -> Job | None:
-    return _JOBS.get(job_id)
+    with _JOBS_LOCK:
+        return _JOBS.get(job_id)
 
 
 def list_jobs() -> list[Job]:
-    return sorted(_JOBS.values(), key=lambda j: j.started_at, reverse=True)
+    with _JOBS_LOCK:
+        return sorted(_JOBS.values(), key=lambda j: j.started_at, reverse=True)
 
 
 def job_log_tail(job: Job, lines: int = 100) -> str:
-    if not job.log_file.exists():
+    if lines <= 0:
         return ""
-    content = job.log_file.read_text(errors="replace").splitlines()
+    try:
+        with job.log_file.open("rb") as log:
+            size = log.seek(0, 2)
+            log.seek(max(0, size - MAX_LOG_BYTES))
+            content = log.read(MAX_LOG_BYTES).decode(errors="replace").splitlines()
+    except FileNotFoundError:
+        # Der Job kann zwischen Abfrage und Logabruf aus der Historie fallen.
+        return ""
     return "\n".join(content[-lines:])

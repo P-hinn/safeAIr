@@ -1,7 +1,7 @@
 import type { UpstreamService } from './config.js'
 
 export type MonitorStatus = 'up' | 'degraded' | 'down'
-export type CapabilityStatus = 'available' | 'unconfigured' | 'unavailable' | 'issue'
+export type CapabilityStatus = 'available' | 'manual' | 'unconfigured' | 'unavailable' | 'issue'
 
 interface MonitorDefinition {
   id: string
@@ -122,6 +122,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+export function isHealthy(value: unknown) {
+  return isRecord(value) && value.status === 'ok'
+}
+
+function hasExpectedBody(monitor: MonitorDefinition, body: unknown) {
+  if (monitor.kind === 'health') return isHealthy(body)
+  if (!isRecord(body)) return false
+  const entries = body[monitor.inventory ?? (monitor.id === 'redteam-scans' ? 'scans' : 'policies')]
+  if (!Array.isArray(entries)) return false
+  return entries.every(entry => {
+    if (!isRecord(entry)) return false
+    if (!monitor.inventory) return !!textValue(entry.id).trim()
+    if (!textValue(entry.name).trim() || !textValue(entry.status).trim()) return false
+    return monitor.inventory !== 'providers'
+      || (Array.isArray(entry.models) && entry.models.every(model => !!textValue(model).trim()))
+  })
+}
+
 function textValue(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value : fallback
 }
@@ -144,7 +162,7 @@ function capabilitiesFrom(checks: InternalCheckResult[], definitionsById: Map<st
 
   for (const check of checks) {
     const definition = definitionsById.get(check.id)
-    if (!definition?.inventory || !isRecord(check.body)) continue
+    if (check.status !== 'up' || !definition?.inventory || !isRecord(check.body)) continue
 
     if (definition.inventory === 'providers') {
       const providers = Array.isArray(check.body.providers) ? check.body.providers : []
@@ -157,7 +175,7 @@ function capabilitiesFrom(checks: InternalCheckResult[], definitionsById: Map<st
           name: textValue(rawProvider.title, id),
           service: check.service,
           category: 'AI Provider',
-          status: statusFor(sourceStatus),
+          status: sourceStatus === 'manual' ? 'manual' : statusFor(sourceStatus),
           sourceStatus,
           detail: textValue(rawProvider.detail, 'Kein Statusdetail verfügbar.')
         })
@@ -205,13 +223,9 @@ async function probe(monitor: MonitorDefinition & { url: string }): Promise<Inte
   const checkedAt = new Date().toISOString()
   try {
     const response = await fetch(monitor.url, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
+    const body: unknown = await response.json().catch(() => undefined)
     const latencyMs = Math.max(1, Math.round(performance.now() - startedAt))
-    let body: unknown
-    try {
-      body = await response.json()
-    } catch {
-      body = undefined
-    }
+    const valid = response.ok && hasExpectedBody(monitor, body)
     return {
       id: monitor.id,
       name: monitor.name,
@@ -219,11 +233,11 @@ async function probe(monitor: MonitorDefinition & { url: string }): Promise<Inte
       path: monitor.publicPath,
       kind: monitor.kind,
       critical: monitor.critical,
-      status: response.ok ? 'up' : response.status >= 500 ? 'down' : 'degraded',
+      status: valid ? 'up' : response.status >= 500 ? 'down' : 'degraded',
       statusCode: response.status,
       latencyMs,
       checkedAt,
-      error: response.ok ? undefined : `HTTP ${response.status} ${response.statusText}`,
+      error: valid ? undefined : response.ok ? 'Unerwartete Antwort des Dienstes' : `HTTP ${response.status} ${response.statusText}`,
       body
     }
   } catch (error) {
@@ -267,11 +281,11 @@ async function run(services: UpstreamService[]): Promise<MonitoringSnapshot> {
     const serviceChecks = checks.filter((check) => check.service === service.name)
     const healthCheck = serviceChecks.find((check) => check.kind === 'health')
     const endpointsUp = serviceChecks.filter((check) => check.status === 'up').length
-    const capabilityIssues = capabilities.filter((capability) => capability.service === service.name && capability.status !== 'available').length
+    const capabilityIssues = capabilities.filter((capability) => capability.service === service.name && capability.status === 'issue').length
     const healthSamples = healthCheck ? history.get(healthCheck.id) ?? [] : []
     const status: MonitorStatus = healthCheck?.status === 'down'
       ? 'down'
-      : serviceChecks.some((check) => check.status !== 'up')
+      : capabilityIssues || serviceChecks.some((check) => check.status !== 'up')
         ? 'degraded'
         : 'up'
     return {
@@ -292,7 +306,7 @@ async function run(services: UpstreamService[]): Promise<MonitoringSnapshot> {
     + capabilities.filter((capability) => capability.status === 'issue').length
   const status: MonitorStatus = checks.some((check) => check.critical && check.status === 'down')
     ? 'down'
-    : checks.some((check) => check.status !== 'up')
+    : activeIssues > 0
       ? 'degraded'
       : 'up'
 

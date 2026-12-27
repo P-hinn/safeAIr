@@ -107,3 +107,75 @@ def test_generate_endpoint_returns_mocked_valid_draft():
         response = TestClient(app).post("/v1/processes/generate", json={"description": "Eine Rechnung wird geprüft und anschließend im ERP verbucht."})
     assert response.status_code == 200
     assert response.json()["activities"][1]["execution_mode"] == "rule_automated"
+
+
+def test_duplicate_ids_across_lanes_activities_and_flows():
+    draft = valid_draft()
+    draft.lanes.append(draft.lanes[0])
+    with pytest.raises(InvalidDraftError, match="Lane-IDs"):
+        validate_graph(draft)
+    for element in (draft.lanes[0], draft.flows[0]):
+        other = valid_draft()
+        other.activities[1].id = element.id
+        with pytest.raises(InvalidDraftError, match="gesamten BPMN"):
+            validate_graph(other)
+
+
+def test_malformed_provider_data_and_transport_errors_never_expose_response_text(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("OPENAI_API_KEY", "example")
+    request = httpx.Request("POST", "https://provider.test/")
+    description = {"description": "Rechnung prüfen und im ERP verbuchen."}
+    client = TestClient(app)
+    for payload, expected in [
+        ({"output": None}, 502),
+        ({"output": [{"content": [{"type": "output_text", "text": "nicht-weitergeben"}]}]}, 422),
+        ({"output": [{"content": [{"type": "refusal", "refusal": "nicht-weitergeben"}]}]}, 422),
+    ]:
+        response = httpx.Response(200, request=request, json=payload)
+        with patch("app.process_generation.httpx.AsyncClient.post", return_value=response):
+            result = client.post("/v1/processes/generate", json=description)
+        assert result.status_code == expected
+        assert "nicht-weitergeben" not in result.text
+    with patch("app.main.generate_process_draft", side_effect=httpx.ConnectError("nicht-weitergeben")):
+        result = client.post("/v1/processes/generate", json=description)
+    assert result.status_code == 502
+    assert "nicht-weitergeben" not in result.text
+
+
+def test_transcription_requires_a_text_value(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("OPENAI_API_KEY", "example")
+    request = httpx.Request("POST", "https://provider.test/")
+    for value, expected in [(None, 502), ("  ", 422), (" Text ", 200)]:
+        response = httpx.Response(200, request=request, json={"text": value})
+        with patch("app.process_generation.httpx.AsyncClient.post", return_value=response):
+            result = TestClient(app).post("/v1/audio/transcriptions", files={"audio": ("note.webm", b"test", "audio/webm")})
+        assert result.status_code == expected
+        if expected == 200:
+            assert result.json()["text"] == "Text"
+
+
+def test_generation_request_keeps_strict_schema_and_disables_storage(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("OPENAI_API_KEY", "example")
+    monkeypatch.setenv("OPENAI_PROCESS_MODEL", "test-model")
+    text = valid_draft().model_dump_json()
+    payload = {"output": [{"type": "reasoning"}, {"content": [{"type": "output_text", "text": text}]}]}
+    response = httpx.Response(200, request=httpx.Request("POST", "https://provider.test/"), json=payload)
+    with patch("app.process_generation.httpx.AsyncClient.post", return_value=response) as post:
+        draft = asyncio.run(generate_process_draft(ProcessGenerationRequest(description="Eine Rechnung elektronisch prüfen.")))
+    assert draft == valid_draft()
+    body = post.call_args.kwargs["json"]
+    assert body["model"] == "test-model"
+    assert body["store"] is False
+    output = body["text"]["format"]
+    assert output["type"] == "json_schema"
+    assert output["strict"] is True
+    schema = output["schema"]
+    for entry in [schema, *schema["$defs"].values()]:
+        assert entry["additionalProperties"] is False
+        assert set(entry["required"]) == set(entry["properties"])

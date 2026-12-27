@@ -9,7 +9,7 @@ _INSTALLED = importlib.util.find_spec("boto3") is not None
 
 
 def _configured() -> bool:
-    return bool(os.environ.get("AWS_REGION")) and bool(os.environ.get("AWS_ACCESS_KEY_ID"))
+    return all(os.environ.get(key) for key in ("AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"))
 
 
 class AwsComprehendEngine:
@@ -38,7 +38,7 @@ class AwsComprehendEngine:
         import boto3
 
         client = boto3.client("comprehend", region_name=os.environ["AWS_REGION"])
-        response = client.detect_pii_entities(Text=text, LanguageCode=language if language in ("en", "es") else "en")
+        response = client.detect_pii_entities(Text=text, LanguageCode=language)
         return [
             PiiFinding(
                 entity_type=e["Type"],
@@ -47,7 +47,7 @@ class AwsComprehendEngine:
                 score=round(float(e["Score"]), 3),
                 text=text[e["BeginOffset"] : e["EndOffset"]],
             )
-            for e in response.get("Entities", [])
+            for e in response["Entities"]
         ]
 
     def anonymize(self, text: str, language: str) -> tuple[str, list[PiiFinding]]:

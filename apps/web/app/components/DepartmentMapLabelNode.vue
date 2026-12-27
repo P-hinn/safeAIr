@@ -1,14 +1,8 @@
 <script setup lang="ts">
-import type { NodeProps } from '@vue-flow/core'
+import type { NodeProps } from '@xyflow/vue'
+import type { LandscapeNodeOf } from '~/types/landscape'
 
-interface DepartmentLabelData {
-  name: string
-  count: number
-  color: string
-  initials: string
-}
-
-defineProps<NodeProps<DepartmentLabelData>>()
+defineProps<NodeProps<LandscapeNodeOf<'departmentLabel'>>>()
 </script>
 
 <template>

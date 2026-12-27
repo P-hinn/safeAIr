@@ -13,7 +13,7 @@ app = FastAPI(title="safAIr Guardrails Service", version="0.2.0")
 
 
 class ScanRequest(BaseModel):
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=100_000, pattern=r"\S")
     engine: str = DEFAULT_ENGINE
 
 
@@ -42,7 +42,7 @@ def _run(fn, text: str):
     except NotImplementedError as e:
         raise HTTPException(status_code=501, detail={"error": {"code": "engine_unavailable", "message": str(e)}})
     except Exception as e:  # Upstream-/API-Fehler sauber melden
-        raise HTTPException(status_code=502, detail={"error": {"code": "engine_error", "message": str(e)}})
+        raise HTTPException(status_code=502, detail={"error": {"code": "engine_error", "message": "Die Guardrail-Engine konnte den Text nicht prüfen."}}) from e
 
 
 @app.get("/health")

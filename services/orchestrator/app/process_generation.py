@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import os
-import re
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 OPENAI_API_URL = "https://api.openai.com/v1"
 OPENAI_TIMEOUT = 150.0
@@ -27,6 +25,8 @@ class ProviderResponseError(RuntimeError):
 
 
 class ProcessGenerationRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     description: str = Field(min_length=20, max_length=20_000)
     company_context: str | None = Field(default=None, max_length=8_000)
 
@@ -81,6 +81,10 @@ def validate_graph(draft: ProcessDraft) -> ProcessDraft:
     node_ids = [activity.id for activity in draft.activities]
     flow_ids = [flow.id for flow in draft.flows]
     lane_ids = {lane.id for lane in draft.lanes}
+    if len(lane_ids) != len(draft.lanes):
+        raise _error("Lane-IDs müssen eindeutig sein.")
+    if lane_ids.intersection(node_ids + flow_ids) or set(node_ids).intersection(flow_ids):
+        raise _error("IDs müssen im gesamten BPMN-Dokument eindeutig sein.")
     if len(node_ids) != len(set(node_ids)):
         raise _error("Aktivitäts-IDs müssen eindeutig sein.")
     if len(flow_ids) != len(set(flow_ids)):
@@ -102,6 +106,9 @@ def validate_graph(draft: ProcessDraft) -> ProcessDraft:
     for flow in draft.flows:
         outgoing[flow.source].add(flow.target)
         incoming[flow.target].add(flow.source)
+
+    if any(incoming[node_id] for node_id in starts) or any(outgoing[node_id] for node_id in ends):
+        raise _error("Start- und Endereignisse dürfen keine ein- bzw. ausgehenden Flows haben.")
 
     reachable = set(starts)
     queue = list(starts)
@@ -135,12 +142,20 @@ def _api_key() -> str:
 
 
 def _extract_response_text(payload: dict) -> str:
-    for item in payload.get("output", []):
-        for content in item.get("content", []):
+    output = payload.get("output") if isinstance(payload, dict) else None
+    if not isinstance(output, list):
+        raise ProviderResponseError("Der Anbieter lieferte eine ungültige Entwurfsantwort.")
+    for item in output:
+        if not isinstance(item, dict) or not isinstance(item.get("content"), list):
+            continue
+        for content in item["content"]:
+            if not isinstance(content, dict):
+                continue
             if content.get("type") == "refusal":
-                raise InvalidDraftError(content.get("refusal") or "Die Anfrage wurde vom Modell abgelehnt.")
-            if content.get("type") == "output_text" and content.get("text"):
-                return content["text"]
+                raise InvalidDraftError("Diese Anfrage wird vom Modell nicht unterstützt.")
+            text = content.get("text")
+            if content.get("type") == "output_text" and isinstance(text, str) and text.strip():
+                return text
     raise ProviderResponseError("Die OpenAI-Antwort enthielt keinen strukturierten Entwurf.")
 
 
@@ -195,14 +210,13 @@ async def _request_draft(description: str, company_context: str | None, repair_e
     try:
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        detail = re.sub(r"\s+", " ", response.text)[:500]
-        raise ProviderResponseError(f"OpenAI Responses API: {response.status_code} {detail}") from exc
+        raise ProviderResponseError(f"Prozessgenerierung fehlgeschlagen (HTTP {response.status_code}). Bitte Modell und API-Zugang prüfen.") from exc
     try:
         return ProcessDraft.model_validate_json(_extract_response_text(response.json()))
-    except (json.JSONDecodeError, ValueError) as exc:
+    except ValueError as exc:
         if isinstance(exc, InvalidDraftError):
             raise
-        raise InvalidDraftError(f"Strukturierte Ausgabe ist ungültig: {exc}") from exc
+        raise InvalidDraftError("Der Anbieter lieferte keinen gültigen Prozessentwurf. Bitte die Beschreibung präzisieren.") from exc
 
 
 async def generate_process_draft(request: ProcessGenerationRequest) -> ProcessDraft:
@@ -226,9 +240,12 @@ async def transcribe_audio(filename: str, content: bytes, content_type: str) -> 
     try:
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        detail = re.sub(r"\s+", " ", response.text)[:500]
-        raise ProviderResponseError(f"OpenAI Transcription API: {response.status_code} {detail}") from exc
-    text = str(response.json().get("text", "")).strip()
+        raise ProviderResponseError(f"Transkription fehlgeschlagen (HTTP {response.status_code}). Bitte Modell und API-Zugang prüfen.") from exc
+    payload = response.json()
+    text = payload.get("text") if isinstance(payload, dict) else None
+    if not isinstance(text, str):
+        raise ProviderResponseError("Der Anbieter lieferte kein gültiges Transkript.")
+    text = text.strip()
     if not text:
         raise InvalidDraftError("Die Audiodatei enthielt kein verwertbares Transkript.")
     return {"text": text, "model": model}

@@ -52,7 +52,7 @@ export function createSessionToken(now = Date.now()) {
 export function verifySessionToken(token?: string) {
   if (!token || !protectionConfigured()) return false
   const [payload, suppliedSignature, extra] = token.split('.')
-  if (!payload || !suppliedSignature || extra || !safeEqual(signature(payload), suppliedSignature)) return false
+  if (!payload || !suppliedSignature || extra !== undefined || !safeEqual(signature(payload), suppliedSignature)) return false
 
   try {
     const expiresAt = Number(Buffer.from(payload, 'base64url').toString('utf8'))
@@ -68,6 +68,7 @@ export function hasValidSession(event: H3Event) {
 
 function requestUsesHttps(event: H3Event) {
   if (process.env.COOKIE_SECURE === 'true') return true
+  if (process.env.TRUST_PROXY !== 'true') return Boolean('encrypted' in event.node.req.socket && event.node.req.socket.encrypted)
   const forwardedProtocol = getRequestHeader(event, 'x-forwarded-proto')?.split(',')[0]?.trim()
   return forwardedProtocol === 'https'
 }
@@ -93,6 +94,13 @@ export function clearSiteSession(event: H3Event) {
 
 export function safeNextPath(value: unknown) {
   if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return '/'
-  if (value.startsWith('/login') || value.startsWith('/auth/')) return '/'
-  return value
+  if (/[\\\u0000-\u001f\u007f]/.test(value)) return '/'
+  try {
+    const url = new URL(value, 'https://safair.invalid')
+    const decoded = decodeURIComponent(url.pathname)
+    if (url.origin !== 'https://safair.invalid' || /^\/(?:[\/\\]|login(?:\/|$)|auth(?:\/|$))/i.test(decoded)) return '/'
+    return url.pathname + url.search + url.hash
+  } catch {
+    return '/'
+  }
 }

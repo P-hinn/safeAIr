@@ -32,8 +32,14 @@ class PiiEngine(Protocol):
 
 
 def mask_by_findings(text: str, findings: list[PiiFinding]) -> str:
-    """Generische Anonymisierung: ersetzt Fundstellen von hinten nach vorn durch <TYP>."""
-    result = text
-    for f in sorted(findings, key=lambda f: f.start, reverse=True):
-        result = result[: f.start] + f"<{f.entity_type}>" + result[f.end :]
-    return result
+    """Ersetzt die Vereinigung überlappender Fundstellen im Originaltext."""
+    parts: list[str] = []
+    cursor = 0
+    for finding in sorted(findings, key=lambda item: (item.start, -item.end)):
+        if not 0 <= finding.start < finding.end <= len(text):
+            raise ValueError("Ungültige Fundstelle der PII-Engine.")
+        if finding.start >= cursor:
+            parts.extend((text[cursor:finding.start], f"<{finding.entity_type}>"))
+        cursor = max(cursor, finding.end)
+    parts.append(text[cursor:])
+    return "".join(parts)

@@ -1,31 +1,15 @@
 <script setup lang="ts">
-const config = useRuntimeConfig()
+import { type EngineInfo, engineInventorySchema, toolInventorySchema } from '~/utils/service'
+import { providerInventorySchema } from '~/utils/policy'
+
 const { dataFlows, tools } = useProcessMap()
-
-interface EngineInfo {
-  name: string
-  title: string
-  status: string
-  detail: string
-  docs_url?: string
-}
-
-const { data: piiEngines } = await useFetch<{ engines: EngineInfo[] }>(
-  `${config.public.apiBase}/api/pii/v1/engines`,
-  { server: false, lazy: true, credentials: 'include' }
-)
-const { data: guardrailEngines } = await useFetch<{ engines: EngineInfo[] }>(
-  `${config.public.apiBase}/api/guardrails/v1/engines`,
-  { server: false, lazy: true, credentials: 'include' }
-)
-const { data: moderationEngines } = await useFetch<{ engines: EngineInfo[] }>(
-  `${config.public.apiBase}/api/moderation/v1/engines`,
-  { server: false, lazy: true, credentials: 'include' }
-)
-const { data: redteamTools } = await useFetch<{ tools: EngineInfo[] }>(
-  `${config.public.apiBase}/api/redteam/v1/tools`,
-  { server: false, lazy: true, credentials: 'include' }
-)
+const pii = useServiceData('/api/pii/v1/engines', engineInventorySchema)
+const guardrails = useServiceData('/api/guardrails/v1/engines', engineInventorySchema)
+const moderation = useServiceData('/api/moderation/v1/engines', engineInventorySchema)
+const redteam = useServiceData('/api/redteam/v1/tools', toolInventorySchema)
+const providers = useServiceData('/api/orchestrator/v1/providers', providerInventorySchema)
+const search = ref('')
+const readyOnly = ref(false)
 
 const roadmap = [
   { title: 'Microsoft Purview', detail: 'Enterprise Data Governance – Roadmap', docs_url: 'https://www.microsoft.com/en-us/security/business/microsoft-purview' },
@@ -34,78 +18,119 @@ const roadmap = [
   { title: 'pii-anon', detail: 'Kandidat für zusätzliche PII-Engine – evaluieren', docs_url: 'https://github.com/subhash-holla/pii-anon' }
 ]
 
-const statusColor = (s: string) => (s === 'ready' ? 'var(--ok)' : 'var(--muted)')
-const statusLabel = (s: string) =>
-  s === 'ready' ? '● aktiv' : s === 'not_configured' ? '○ nicht konfiguriert' : s === 'not_installed' ? '○ nicht installiert' : s
-const referencedFlows = (id: string) => dataFlows.value.filter((flow) =>
-  flow.aiToolId === id || flow.linkedGuardrailIds.includes(id) || (id === 'heuristic' && flow.linkedGuardrailIds.includes('safair-guard'))
-)
+const groups = computed(() => [
+  { title: 'Personenbezogene Daten', path: '/pii', source: pii, items: pii.data.value?.engines },
+  { title: 'Guardrails', path: '/guardrails', source: guardrails, items: guardrails.data.value?.engines },
+  { title: 'Moderation', path: '/moderation', source: moderation, items: moderation.data.value?.engines },
+  { title: 'Chat-Anbieter', path: '/playground', source: providers, items: providers.data.value?.providers },
+  { title: 'Prüfläufe', path: '/redteam', source: redteam, items: redteam.data.value?.tools }
+].map(group => ({
+  ...group,
+  items: (group.items ?? []).filter(item => matches(group.title, item.name, item.title, item.detail)
+    && (!readyOnly.value || ['ready', 'manual'].includes(item.status))) as EngineInfo[]
+})))
+const busy = computed(() => groups.value.some(group => ['idle', 'pending'].includes(group.source.status.value)))
+const count = computed(() => groups.value.reduce((sum, group) => sum + group.items.length, 0))
+const references = computed(() => tools.filter(item => matches(item.name, item.vendor, item.category)))
+const candidates = computed(() => roadmap.filter(item => matches(item.title, item.detail)))
+const riskLabels = { high: 'hoch', medium: 'mittel', low: 'niedrig' }
+
+function matches(...fields: string[]) {
+  return fields.some(field => field?.toLowerCase().includes(search.value.trim().toLowerCase()))
+}
+function referencedFlows(id: string) {
+  return dataFlows.value.filter(flow => flow.aiToolId === id || flow.linkedGuardrailIds.includes(id)
+    || (id === 'heuristic' && flow.linkedGuardrailIds.includes('safair-guard')))
+}
+async function reload() {
+  await Promise.all(groups.value.map(group => group.source.refresh()))
+}
 </script>
 
 <template>
-  <div>
-    <h1>Tool-Katalog</h1>
-    <p style="color: var(--muted)">
-      Alle angebundenen Engines und Tools mit Status. Aktivierungshinweise stehen jeweils dabei –
-      Details in <code>docs/tools.md</code>.
-    </p>
+  <div class="tool-page">
+    <header class="page-head">
+      <div>
+        <p class="page-kicker">Dienste und Modelle</p>
+        <h1>Tool-Katalog</h1>
+        <p class="page-description">Sieh nach, welche Prüfdienste eingerichtet sind und wo du sie ausprobieren kannst.</p>
+      </div>
+      <button class="button-secondary" :disabled="busy" @click="reload">{{ busy ? 'Lade Status …' : 'Status aktualisieren' }}</button>
+    </header>
 
-    <div class="card" style="margin-bottom: 1.5rem">
-      <h2 style="margin-top: 0">Freigegebene AI-Tools</h2>
-      <p style="color: var(--muted); font-size: 0.85rem">Diese Einträge sind die Referenz für Anbieter, Freigabestatus und Risiko in Datenflüssen.</p>
-      <ul style="list-style: none; padding: 0; margin: 0">
-        <li v-for="tool in tools" :key="tool.id" style="display: flex; justify-content: space-between; gap: 1rem; padding: 0.6rem 0; border-top: 1px solid var(--border)">
-          <span><strong>{{ tool.name }}</strong><small style="color: var(--muted); display: block">{{ tool.vendor }} · {{ tool.category }} · Risiko {{ tool.risk }}</small><NuxtLink v-if="referencedFlows(tool.id).length" to="/process-map" style="color: var(--purple); font-size: 0.75rem">{{ referencedFlows(tool.id).length }} verknüpfte Datenflüsse →</NuxtLink></span>
-          <span :style="{ color: tool.status === 'active' ? 'var(--ok)' : 'var(--warn)', whiteSpace: 'nowrap' }">{{ tool.status === 'active' ? '● freigegeben' : tool.status === 'pilot' ? '◐ Pilot' : '○ geplant' }}</span>
-        </li>
-      </ul>
+    <div class="tool-head">
+      <input v-model="search" class="tool-input" type="search" aria-label="Tool-Katalog durchsuchen" placeholder="Dienst, Anbieter oder Kategorie suchen" />
+      <label class="filter"><input v-model="readyOnly" type="checkbox" /> Nur einsatzbereite Dienste</label>
+      <strong class="tool-note" role="status">{{ count }} Dienste gefunden</strong>
     </div>
+    <div v-if="!busy && !count" class="card tool-empty">
+      <p>Keine passenden Dienste gefunden.</p>
+      <button class="button-secondary" @click="search = ''; readyOnly = false">Filter zurücksetzen</button>
+    </div>
+    <template v-for="group in groups" :key="group.path">
+      <section v-if="group.items.length || group.source.status.value !== 'success'" class="card tool-stack">
+        <h2>{{ group.title }}</h2>
+        <div v-if="group.source.status.value === 'error'" class="tool-message tool-message--error" role="alert">
+          Dienst nicht erreichbar. <button class="button-secondary" @click="group.source.refresh()">Neu laden</button>
+        </div>
+        <p v-else-if="group.source.status.value !== 'success'" class="tool-note">Status wird geladen …</p>
+        <article v-for="item in group.items" :key="item.name" class="catalog-row">
+          <div class="item-info">
+            <div class="tool-head">
+              <h3>{{ item.title }}</h3>
+              <span class="state" :class="{ ready: ['ready', 'manual'].includes(item.status) }">{{ engineStatus(item.status) }}</span>
+            </div>
+            <p class="tool-note">{{ item.detail }}</p>
+            <div class="tool-actions">
+              <NuxtLink v-if="group.path !== '/redteam' && group.path !== '/playground'" class="tool-link" :to="{ path: group.path, query: { engine: item.name } }">
+                {{ item.status === 'ready' ? 'Prüfung öffnen' : 'Einrichtung ansehen' }}
+              </NuxtLink>
+              <NuxtLink v-else-if="group.path === '/playground'" class="tool-link" :to="{ path: '/playground', query: { provider: item.name } }">
+                {{ ['ready', 'manual'].includes(item.status) ? 'Chat öffnen' : 'Einrichtung ansehen' }}
+              </NuxtLink>
+              <NuxtLink v-else class="tool-link" to="/redteam">Prüfläufe ansehen</NuxtLink>
+              <a v-if="item.docs_url && item.docs_url.startsWith('https://')" :href="item.docs_url" class="tool-link" target="_blank" rel="noopener noreferrer">Dokumentation ↗</a>
+              <details v-if="referencedFlows(item.name).length">
+                <summary>{{ referencedFlows(item.name).length }} Datenflüsse</summary>
+                <NuxtLink v-for="flow in referencedFlows(item.name)" :key="flow.id" class="tool-link" :to="{ path: '/process-map', query: { process: flow.sourceProcessId, flow: flow.id } }">{{ flow.label }}</NuxtLink>
+              </details>
+            </div>
+          </div>
+        </article>
+      </section>
+    </template>
 
-    <div
-      v-for="section in [
-        { title: 'PII-Erkennung & Anonymisierung', items: piiEngines?.engines },
-        { title: 'Guardrails', items: guardrailEngines?.engines },
-        { title: 'Content-Moderation', items: moderationEngines?.engines },
-        { title: 'Testing & Red Teaming', items: redteamTools?.tools }
-      ]"
-      :key="section.title"
-      class="card"
-      style="margin-bottom: 1.5rem"
-    >
-      <h2 style="margin-top: 0">{{ section.title }}</h2>
-      <p v-if="!section.items?.length" style="color: var(--muted)">Service nicht erreichbar.</p>
-      <ul v-else style="list-style: none; padding: 0; margin: 0">
-        <li
-          v-for="e in section.items"
-          :key="e.name"
-          style="display: flex; justify-content: space-between; gap: 1rem; padding: 0.6rem 0; border-top: 1px solid var(--border)"
-        >
-          <span>
-            <a v-if="e.docs_url" :href="e.docs_url" target="_blank" style="color: var(--accent)">{{ e.title }}</a>
-            <strong v-else>{{ e.title }}</strong>
-            <span style="color: var(--muted); font-size: 0.85rem; display: block">{{ e.detail }}</span>
-            <NuxtLink v-if="referencedFlows(e.name).length" to="/process-map" style="color: var(--purple); font-size: 0.75rem; display: block; margin-top: 0.2rem">{{ referencedFlows(e.name).length }} verknüpfte Datenflüsse →</NuxtLink>
-          </span>
-          <span :style="{ color: statusColor(e.status), whiteSpace: 'nowrap' }">{{ statusLabel(e.status) }}</span>
-        </li>
-      </ul>
-    </div>
-
-    <div class="card">
-      <h2 style="margin-top: 0">Roadmap / Evaluierung</h2>
-      <ul style="list-style: none; padding: 0; margin: 0">
-        <li
-          v-for="r in roadmap"
-          :key="r.title"
-          style="display: flex; justify-content: space-between; gap: 1rem; padding: 0.6rem 0; border-top: 1px solid var(--border)"
-        >
-          <span>
-            <a :href="r.docs_url" target="_blank" style="color: var(--accent)">{{ r.title }}</a>
-            <span style="color: var(--muted); font-size: 0.85rem; display: block">{{ r.detail }}</span>
-          </span>
-          <span style="color: var(--muted); white-space: nowrap">◌ geplant</span>
-        </li>
-      </ul>
-    </div>
+    <details v-if="references.length && !readyOnly" class="card" :open="!!search">
+      <summary>Werkzeuge der Prozesslandkarte ({{ references.length }})</summary>
+      <p class="tool-note">Die hinterlegten Freigaben und Risikostufen sind Beispielwerte für die Prozessplanung. Den aktuellen Betriebsstatus findest du oben.</p>
+      <div v-for="item in references" :key="item.id" class="catalog-row tool-head">
+        <div>
+          <strong>{{ item.name }}</strong>
+          <p class="tool-note">{{ item.vendor }} · {{ item.category }} · Risiko {{ riskLabels[item.risk] }}</p>
+          <NuxtLink v-for="flow in referencedFlows(item.id)" :key="flow.id" class="tool-link" :to="{ path: '/process-map', query: { process: flow.sourceProcessId, flow: flow.id } }">{{ flow.label }}</NuxtLink>
+        </div>
+        <span class="state">{{ engineStatus(item.status) }}</span>
+      </div>
+    </details>
+    <details v-if="candidates.length && !readyOnly" class="card" :open="!!search">
+      <summary>Zur Evaluierung vorgemerkt ({{ candidates.length }})</summary>
+      <div v-for="item in candidates" :key="item.title" class="catalog-row">
+        <a :href="item.docs_url" class="tool-link" target="_blank" rel="noopener noreferrer">{{ item.title }} ↗</a>
+        <p class="tool-note">{{ item.detail }}</p>
+      </div>
+    </details>
   </div>
 </template>
+
+<style scoped>
+.tool-input { flex: 1 1 270px; max-width: 470px; }
+.filter { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 650; cursor: pointer; }
+.catalog-row { border-top: 1px solid var(--border); padding-top: 16px; }
+details .catalog-row { margin-top: 16px; }
+.item-info { display: grid; gap: 7px; }
+.item-info h3 { font-size: 16px; }
+.state { padding: 5px 9px; font-size: 12px; font-weight: 700; background: var(--surface-muted); color: var(--ink-soft); }
+.state.ready { background: var(--ok-soft); color: var(--ok); }
+.tool-actions { gap: 12px; }
+.tool-link { display: inline-block; margin-right: 6px; overflow-wrap: anywhere; }
+</style>

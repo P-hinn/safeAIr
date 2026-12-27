@@ -29,7 +29,8 @@ export default defineEventHandler(async (event) => {
   setResponseHeader(event, 'X-Frame-Options', 'DENY')
   setResponseHeader(event, 'Permissions-Policy', 'camera=(), microphone=(self), geolocation=()')
 
-  const path = getRequestPath(event).split('?')[0]
+  const requestPath = getRequestPath(event)
+  const path = requestPath.split('?')[0]
   if (PUBLIC_PATHS.has(path)) return
   if (!protectionRequired()) return
 
@@ -44,7 +45,7 @@ export default defineEventHandler(async (event) => {
 
   const acceptsHtml = getRequestHeader(event, 'accept')?.includes('text/html')
   if (acceptsHtml) {
-    const next = encodeURIComponent(path)
+    const next = encodeURIComponent(requestPath)
     return sendRedirect(event, `/login?next=${next}`, 302)
   }
 

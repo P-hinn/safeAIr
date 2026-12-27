@@ -1,82 +1,56 @@
 <script setup lang="ts">
 import { calculateProcessMetrics } from '~/composables/useProcessMap'
 
-const config = useRuntimeConfig()
-const {
-  processes,
-  metrics,
-  totalSteps,
-  aiEnabledSteps,
-  coverage,
-  assignedToolIds,
-  openHighRisks,
-  findTool
-} = useProcessMap()
+import { actionsCsv, governanceActions } from '~/utils/actions'
+import { policyInventorySchema } from '~/utils/policy'
 
-interface HealthResponse {
-  status: string
-  services: Record<string, { status: string }>
-}
-
-const { data, error, refresh, status } = await useFetch<HealthResponse>(
-  `${config.public.apiBase}/health`,
-  { server: false, lazy: true, credentials: 'include' }
-)
-
-const today = new Intl.DateTimeFormat('de-DE', {
-  weekday: 'long', day: '2-digit', month: 'long', year: 'numeric'
-}).format(new Date())
-
-const onlineServices = computed(() => {
-  if (!data.value?.services) return 0
-  return Object.values(data.value.services).filter((service) => service.status === 'ok').length
+const { processes, metrics, dataFlows, demoPreset, storageProblem, storageLoaded } = useProcessMap()
+const { data, state, refresh, status } = usePlatformHealth()
+const coverage = computed(() => {
+  const { activities, automatedActivities, aiActivities } = metrics.value
+  const angle = 360 / (activities || 1)
+  return {
+    rules: automatedActivities - aiActivities,
+    style: { '--ai': aiActivities * angle + 'deg', '--automated': automatedActivities * angle + 'deg' }
+  }
 })
-
+const onlineServices = computed(() => Object.values(data.value?.services ?? {}).filter(service => service.status === 'ok').length)
 const totalServices = computed(() => Object.keys(data.value?.services ?? {}).length)
-
-const processMetrics = (process: (typeof processes.value)[number]) => calculateProcessMetrics([process])
-
-const processToolCount = (process: (typeof processes.value)[number]) =>
-  new Set(process.steps.flatMap((step) => step.toolIds)).size
-
-const attentionItems = computed(() => {
-  const items: { level: 'high' | 'medium' | 'info'; title: string; detail: string; processId: string }[] = []
-
-  for (const issue of openHighRisks.value.slice(0, 2)) {
-    items.push({
-      level: 'high',
-      title: `Governance-Lücke: ${issue.step.title}`,
-      detail: `${issue.process.name} · Kritische Aktivität ohne vollständige Kontrolle oder erforderliche Human-Freigabe.`,
-      processId: issue.process.id
-    })
-  }
-
-  const pilotAssignments = processes.value.flatMap((process) => process.steps.flatMap((step) =>
-    step.toolIds
-      .map(findTool)
-      .filter((tool) => tool?.status === 'pilot' && step.risk === 'high')
-      .map((tool) => ({ process, step, tool }))
-  ))
-
-  if (pilotAssignments[0]) {
-    items.push({
-      level: 'medium',
-      title: `${pilotAssignments[0].tool?.name} in kritischem Prozess`,
-      detail: `${pilotAssignments[0].process.name} · Pilotstatus vor Produktivfreigabe prüfen.`,
-      processId: pilotAssignments[0].process.id
-    })
-  }
-
-  if (!items.length) {
-    items.push({
-      level: 'info',
-      title: 'Keine akuten Handlungsfelder',
-      detail: 'Alle kritischen Prozessschritte verfügen über dokumentierte Kontrollen.',
-      processId: processes.value[0]?.id ?? ''
-    })
-  }
-  return items.slice(0, 3)
+const search = ref('')
+const expanded = ref(false)
+const urgentOnly = ref(false)
+const taskSearch = ref('')
+const visibleProcesses = computed(() => {
+  const term = search.value.trim().toLowerCase()
+  return processes.value.filter(process => [process.name, process.domain, process.owner]
+    .some(field => field.toLowerCase().includes(term)))
+    .map(process => ({ ...process, metrics: calculateProcessMetrics([process]) }))
 })
+const policyInventory = useServiceData('/api/orchestrator/v1/policies', policyInventorySchema)
+const hasPolicyLinks = computed(() => dataFlows.value.some(flow => flow.linkedPolicyIds.length))
+const policyIds = computed(() => {
+  const policies = policyInventory.data.value?.policies
+  if (policyInventory.status.value !== 'success' || !policies) return undefined
+  return new Set(policies.map(p => p.id))
+})
+const attentionItems = computed(() => governanceActions(processes.value, dataFlows.value, policyIds.value))
+const urgent = computed(() => attentionItems.value.filter(item => item.level === 'high'))
+const filteredItems = computed(() => {
+  const items = urgentOnly.value ? urgent.value : attentionItems.value
+  const term = taskSearch.value.trim().toLowerCase()
+  if (!term) return items
+  return items.filter(item => [item.title, item.type, item.owner, item.processName, item.detail]
+    .some(field => field.toLowerCase().includes(term)))
+})
+const visibleItems = computed(() => expanded.value ? filteredItems.value : filteredItems.value.slice(0, 4))
+const today = useState('dashboard-date', () => new Intl.DateTimeFormat('de-DE', {
+  weekday: 'long', day: '2-digit', month: 'long', year: 'numeric', timeZone: 'Europe/Berlin'
+}).format(new Date()))
+
+function exportActions() {
+  const date = new Date().toISOString().slice(0, 10)
+  downloadText(`safair-aufgaben-${date}.csv`, actionsCsv(filteredItems.value), 'text/csv')
+}
 
 const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : status === 'pilot' ? 'Pilot' : 'Geplant'
 </script>
@@ -85,19 +59,34 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
   <div class="dashboard-page">
     <header class="page-head dashboard-head">
       <div>
-        <p class="page-kicker">Executive Overview</p>
-        <h1>AI Governance auf einen Blick</h1>
-        <p class="page-description">Transparenz über KI-Einsatz, Prozessabdeckung und operative Risiken im gesamten Unternehmen.</p>
+        <p class="page-kicker">Governance-Übersicht</p>
+        <h1>KI-Governance auf einen Blick</h1>
+        <p class="page-description">Sieh, wo KI im Einsatz ist und welche Kontrollen noch fehlen.</p>
       </div>
       <div class="head-actions">
         <span class="report-date">{{ today }}</span>
+        <a v-if="storageLoaded && attentionItems.length" class="button button-secondary tasks-jump" href="#aufgaben">Offene Punkte ({{ attentionItems.length }}) ↓</a>
         <NuxtLink to="/process-map" class="button">
-          Prozesslandkarte ansehen
+          Zur Prozesskarte
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6" /></svg>
         </NuxtLink>
       </div>
     </header>
 
+    <div class="workspace-bar">
+      <span v-if="!storageLoaded" role="status">Prozesskarte wird geladen …</span>
+      <span v-else-if="storageProblem" class="storage-warning" role="alert">Lokaler Speicher gestört. <NuxtLink to="/process-map">Karte prüfen und sichern</NuxtLink></span>
+      <span v-else-if="demoPreset !== 'custom'"><strong>Beispieldaten</strong> · <NuxtLink to="/process-map">Eigene Karte anlegen oder importieren</NuxtLink></span>
+      <span v-else><strong>Eigene Karte</strong> · Nur in diesem Browser gespeichert</span>
+      <NuxtLink to="/playground" class="tool-link">Policies testen und vergleichen →</NuxtLink>
+    </div>
+
+    <section v-if="storageLoaded && !processes.length" class="card tool-empty">
+      <h2>Noch keine Prozesse erfasst</h2>
+      <p class="tool-note">Erstelle einen Prozess oder importiere deine BPMN-Datei. Hier erscheinen dann Kennzahlen und offene Kontrollen.</p>
+      <NuxtLink class="button" to="/process-map">Zur Prozesslandkarte</NuxtLink>
+    </section>
+    <template v-else-if="storageLoaded">
     <section class="kpi-grid" aria-label="Management-Kennzahlen">
       <article class="kpi-card">
         <div class="kpi-icon kpi-icon--blue">
@@ -115,7 +104,7 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.5 6.5a4 4 0 0 0-5-5l2 2-3 3-2-2a4 4 0 0 0 5 5L19 17l-2 2-7.5-7.5"/></svg>
         </div>
         <div class="kpi-content">
-          <span>Automatisierungsgrad</span>
+          <span>Automatisierungs&shy;grad</span>
           <strong>{{ metrics.automationRate }}%</strong>
           <small><b>{{ metrics.automatedActivities }}</b> von {{ metrics.activities }} Aktivitäten</small>
         </div>
@@ -137,7 +126,7 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 17 10 11l4 4 6-8"/><path d="M14 7h6v6"/></svg>
         </div>
         <div class="kpi-content">
-          <span>Automatisierungspotenzial</span>
+          <span>Automatisierungs&shy;potenzial</span>
           <strong>{{ metrics.automationPotential }}%</strong>
           <small><b>{{ metrics.potentialActivities }}</b> manuelle Aktivitäten automatisierbar</small>
         </div>
@@ -149,20 +138,20 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
         </div>
         <div class="kpi-content">
           <span>Governance Score</span>
-          <strong>{{ metrics.governanceScore }}<em>/100</em></strong>
-          <small><b>Kontrollen</b> in allen Prozessen dokumentiert</small>
+          <strong>{{ metrics.activities ? metrics.governanceScore : '–' }}<em>/100</em></strong>
+          <small>Aktivitäten mit Verantwortung, Kontrolle und ggf. Freigabe</small>
         </div>
       </article>
 
       <article class="kpi-card">
-        <div class="kpi-icon" :class="openHighRisks.length ? 'kpi-icon--amber' : 'kpi-icon--green'">
+        <div class="kpi-icon" :class="urgent.length ? 'kpi-icon--amber' : 'kpi-icon--green'">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
         </div>
         <div class="kpi-content">
-          <span>Handlungsfelder</span>
-          <strong>{{ openHighRisks.length }}</strong>
-          <small v-if="openHighRisks.length"><b>Priorisierung</b> im Governance Board</small>
-          <small v-else><b>Keine</b> kritischen Lücken</small>
+          <span><a class="kpi-tasks" href="#aufgaben">Offene Punkte ↓</a></span>
+          <strong>{{ attentionItems.length }}</strong>
+          <small v-if="attentionItems.length">{{ urgent.length }} davon mit hoher Priorität</small>
+          <small v-else>Keine offenen Kontrollen gefunden</small>
         </div>
       </article>
     </section>
@@ -178,25 +167,28 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
         </div>
 
         <div class="coverage-summary">
-          <div class="score-ring" :style="{ '--score': `${metrics.automationRate * 3.6}deg` }">
-            <div><strong>{{ metrics.automationRate }}%</strong><span>Automatisiert</span></div>
+          <div class="score-ring" :style="coverage.style">
+            <div><strong>{{ metrics.activities }}</strong><span>{{ metrics.activities === 1 ? 'Aktivität' : 'Aktivitäten' }}</span></div>
           </div>
           <div class="coverage-copy">
-            <h3>Automatisierung und KI werden getrennt ausgewiesen</h3>
-            <p>{{ metrics.automatedActivities }} Aktivitäten sind technisch automatisiert; {{ metrics.aiActivities }} davon arbeiten KI-assistiert oder KI-autonom. Safety- und Datenschutztools erhöhen den KI-Anteil nicht.</p>
+            <h3>Wie werden die Aktivitäten ausgeführt?</h3>
+            <p v-if="metrics.activities">{{ metrics.automationRate }} % der Aktivitäten laufen ganz oder teilweise automatisiert. Bei {{ metrics.aiShare }} % kommt KI zum Einsatz.</p>
+            <p v-else>Bisher sind keine Aktivitäten erfasst.</p>
             <div class="coverage-legend">
-              <span><i class="legend-dot legend-dot--blue" /> Automatisiert</span>
-              <span><i class="legend-dot legend-dot--purple" /> KI {{ metrics.aiShare }}%</span>
-              <span><i class="legend-dot" /> Manuell</span>
+              <span><i class="legend-dot legend-dot--purple" /> Mit KI {{ metrics.aiActivities }}</span>
+              <span><i class="legend-dot legend-dot--rules" /> Regelbasiert {{ coverage.rules }}</span>
+              <span><i class="legend-dot" /> Manuell {{ metrics.manualActivities }}</span>
             </div>
           </div>
         </div>
 
         <div class="process-list">
+          <input v-model="search" class="tool-input" type="search" placeholder="Prozess, Bereich oder Verantwortung suchen" aria-label="Prozesse durchsuchen" />
+          <p v-if="!visibleProcesses.length" class="tool-note" role="status">Keine passenden Prozesse gefunden.</p>
           <NuxtLink
-            v-for="process in processes"
+            v-for="process in visibleProcesses"
             :key="process.id"
-            :to="`/process-map?process=${process.id}`"
+            :to="{ path: '/process-map', query: { process: process.id } }"
             class="process-row"
           >
             <div class="process-avatar">{{ process.name.slice(0, 2).toUpperCase() }}</div>
@@ -205,38 +197,55 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
                 <strong>{{ process.name }}</strong>
                 <span class="status-pill" :class="process.status === 'active' ? 'status-ok' : process.status === 'pilot' ? 'status-warn' : 'status-neutral'">{{ statusLabel(process.status) }}</span>
               </div>
-              <div class="progress-line"><span :style="{ width: `${processMetrics(process).automationRate}%` }" /></div>
+              <div class="progress-line"><span :style="{ width: `${process.metrics.automationRate}%` }" /></div>
             </div>
-            <div class="process-stat"><strong>{{ processMetrics(process).automationRate }}%</strong><span>Autom.</span></div>
-            <div class="process-stat"><strong>{{ processMetrics(process).aiShare }}%</strong><span>KI</span></div>
+            <div class="process-stat"><strong>{{ process.metrics.automationRate }}%</strong><span>Autom.</span></div>
+            <div class="process-stat"><strong>{{ process.metrics.aiShare }}%</strong><span>KI</span></div>
             <svg class="row-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg>
           </NuxtLink>
         </div>
       </article>
 
       <aside class="right-column">
-        <article class="card attention-card">
+        <article id="aufgaben" tabindex="-1" class="card attention-card">
           <div class="section-head">
             <div>
-              <p class="section-kicker section-kicker--attention">Management Attention</p>
+              <p class="section-kicker section-kicker--attention">Prioritäten</p>
               <h2>Offene Punkte</h2>
             </div>
             <span class="attention-count">{{ attentionItems.length }}</span>
           </div>
 
+          <div v-if="attentionItems.length" class="actions-bar">
+            <label><input v-model="urgentOnly" type="checkbox" @change="expanded = false" /> Nur hohe Priorität</label>
+            <button class="button-secondary" :disabled="!filteredItems.length" @click="exportActions">CSV ({{ filteredItems.length }})</button>
+          </div>
           <div class="attention-list">
+            <div v-if="hasPolicyLinks && !policyIds" class="tool-note task-count" role="status">
+              <span v-if="['pending', 'idle'].includes(policyInventory.status.value)">Policy-Verknüpfungen werden geprüft …</span>
+              <template v-else>
+                Policy-Verknüpfungen konnten nicht geprüft werden.
+                <button class="button-ghost" @click="policyInventory.refresh()">Erneut prüfen</button>
+              </template>
+            </div>
+            <input v-if="attentionItems.length" v-model="taskSearch" type="search" class="tool-input task-search" aria-label="Offene Punkte durchsuchen" placeholder="Aufgabe, Prozess oder Zuständigkeit" @input="expanded = false" />
+            <p v-if="taskSearch.trim()" class="tool-note task-count" role="status">{{ filteredItems.length }} von {{ attentionItems.length }} Punkten gefunden</p>
+            <p v-else-if="!filteredItems.length" class="tool-note" role="status">{{ urgentOnly ? 'Keine Punkte mit hoher Priorität.' : 'Keine offenen Kontrollen in der aktuellen Karte.' }}</p>
             <NuxtLink
-              v-for="item in attentionItems"
-              :key="item.title"
-              :to="`/process-map?process=${item.processId}`"
+              v-for="item in visibleItems"
+              :key="item.id"
+              :to="{ path: '/process-map', query: item.query }"
               class="attention-item"
             >
               <span class="attention-marker" :class="`attention-marker--${item.level}`">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path v-if="item.level === 'info'" d="M12 8h.01M11 12h1v4h1"/><path v-else d="M12 8v5M12 17h.01"/><circle cx="12" cy="12" r="9"/></svg>
+                <span aria-hidden="true">{{ item.level === 'high' ? '!' : '·' }}</span>
               </span>
-              <span><strong>{{ item.title }}</strong><small>{{ item.detail }}</small></span>
-              <span class="attention-arrow">→</span>
+              <span><strong>{{ item.title }}</strong><small>{{ item.level === 'high' ? 'Hohe Priorität · ' : '' }}{{ item.processName }}{{ item.owner ? ' · ' + item.owner : '' }}</small><small>{{ item.detail }}</small></span>
+              <span class="attention-arrow" aria-hidden="true">→</span>
             </NuxtLink>
+            <button v-if="filteredItems.length > 4" class="button-secondary more" :aria-expanded="expanded" @click="expanded = !expanded">
+              {{ expanded ? 'Weniger anzeigen' : 'Alle ' + filteredItems.length + ' Punkte anzeigen' }}
+            </button>
           </div>
         </article>
 
@@ -250,19 +259,36 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 11a8.1 8.1 0 1 0 2 5.3M20 4v7h-7"/></svg>
             </button>
           </div>
-          <div v-if="error" class="system-state system-state--error"><span /> Gateway nicht erreichbar</div>
-          <div v-else-if="status === 'pending'" class="system-state"><span class="pulse" /> Status wird geladen …</div>
-          <div v-else class="system-state system-state--ok"><span /> {{ onlineServices }} von {{ totalServices }} Services online</div>
-          <p>Technische Detailansicht und einzelne Kontrollen sind unter „Kontrollen & Tests“ verfügbar.</p>
+          <div v-if="state === 'error'" class="system-state system-state--error"><span /> Gateway nicht erreichbar</div>
+          <div v-else-if="state === 'pending'" class="system-state"><span class="pulse" /> Status wird geladen …</div>
+          <div v-else class="system-state" :class="state === 'ok' ? 'system-state--ok' : 'system-state--warn'"><span /> {{ onlineServices }} von {{ totalServices }} Diensten erreichbar</div>
+          <p><NuxtLink class="tool-link" to="/monitoring">Status und Antwortzeiten ansehen →</NuxtLink></p>
         </article>
       </aside>
     </section>
+    </template>
   </div>
 </template>
 
 <style scoped>
+.workspace-bar, .actions-bar { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+.workspace-bar { margin: -6px 0 22px; color: var(--ink-soft); font-size: 13px; }
+.workspace-bar a { color: #354dcc; font-weight: 650; }
+.storage-warning { color: var(--err); }
+.actions-bar { padding: 14px 20px; font-size: 13px; }
+.actions-bar label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+.actions-bar input { width: 17px; height: 17px; margin: 0; accent-color: var(--ink); }
+.actions-bar button { min-height: 34px; font-size: 11px; }
+.attention-list .more { margin-block: 12px; width: 100%; }
+.attention-list .attention-item { padding-block: 12px; overflow-wrap: anywhere; }
+.attention-item:hover strong { text-decoration: underline; }
+.attention-marker { font-weight: 800; font-size: 19px; }
+.process-list input { margin-block: 12px; }
+.system-state--warn { color: var(--warn); background: var(--warn-soft); }
+.system-state--warn > span { background: var(--warn); }
+
 .dashboard-head { align-items: center; }
-.head-actions { display: flex; align-items: center; gap: 17px; }
+.head-actions { display: flex; flex-direction: column-reverse; flex-shrink: 0; align-items: flex-end; gap: 12px; }
 .report-date { color: var(--muted); font-size: 13px; text-transform: capitalize; }
 .button svg { width: 15px; }
 
@@ -278,7 +304,7 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
 .kpi-icon--amber { color: var(--warn); background: var(--warn-soft); }
 .kpi-content { min-width: 0; display: flex; flex: 1; flex-direction: column; }
 .kpi-content > span { margin-bottom: 6px; color: #4f4e48; font-size: 13px; font-weight: 650; }
-.kpi-content > strong { color: var(--text); font-family: 'Space Grotesk', sans-serif; font-size: 32px; line-height: 1.05; letter-spacing: -1.6px; }
+.kpi-content > strong { color: var(--text); font-family: 'Space Grotesk Variable', sans-serif; font-size: 32px; line-height: 1.05; letter-spacing: -1.6px; }
 .kpi-content > strong em { margin-left: 2px; color: var(--muted-light); font-size: 12px; font-style: normal; letter-spacing: 0; }
 .kpi-content small { max-width: 30ch; margin-top: 8px; color: var(--muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; white-space: normal; }
 .kpi-content small b { color: var(--ok); font-weight: 700; }
@@ -293,15 +319,15 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
 .section-kicker--attention { color: var(--warn); }
 
 .coverage-summary { min-height: 174px; margin: 22px 22px 8px; padding: 22px 24px; display: flex; align-items: center; gap: 26px; border: 1px solid var(--ink); border-radius: 0; background: var(--acid); }
-.score-ring { --score: 0deg; width: 105px; height: 105px; flex: 0 0 auto; padding: 8px; border-radius: 50%; background: conic-gradient(var(--ink) var(--score), rgba(23,23,20,.18) 0); }
+.score-ring { width: 112px; height: 112px; flex: 0 0 auto; padding: 9px; border-radius: 50%; background: conic-gradient(var(--purple) var(--ai), var(--ink) var(--ai) var(--automated), #ecebe3 var(--automated)); }
 .score-ring > div { width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; border-radius: 50%; background: var(--acid); box-shadow: inset 0 0 0 1px var(--ink); }
-.score-ring strong { font-family: 'Space Grotesk', sans-serif; font-size: 23px; letter-spacing: -1px; }
-.score-ring span { margin-top: 2px; color: #4f4e48; font-size: 10.5px; font-weight: 750; text-transform: uppercase; }
+.score-ring strong { font-family: 'Space Grotesk Variable', sans-serif; font-size: 23px; letter-spacing: -1px; }
+.score-ring span { margin-top: 2px; color: #4f4e48; font-size: 11px; font-weight: 750; }
 .coverage-copy h3 { margin: 0 0 8px; font-size: 17px; letter-spacing: -0.2px; }
 .coverage-copy p { max-width: 520px; margin: 0; color: #4f4e48; font-size: 13px; line-height: 1.6; }
-.coverage-legend { margin-top: 16px; display: flex; gap: 18px; color: #4f4e48; font-size: 11.5px; font-weight: 650; }
-.legend-dot { width: 7px; height: 7px; display: inline-block; margin-right: 5px; border-radius: 50%; background: #d5dce7; }
-.legend-dot--blue { background: var(--ink); }
+.coverage-legend { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 8px 18px; color: #4f4e48; font-size: 11.5px; font-weight: 650; }
+.legend-dot { width: 9px; height: 9px; display: inline-block; margin-right: 5px; border-radius: 50%; background: #ecebe3; border: 1px solid rgba(23,23,20,.4); }
+.legend-dot--rules { background: var(--ink); }
 .legend-dot--purple { background: var(--purple); }
 
 .process-list { padding: 7px 22px 13px; }
@@ -321,7 +347,11 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
 .row-arrow { width: 15px; color: #9ca8b8; }
 
 .right-column { display: grid; gap: 20px; }
-.attention-card { padding: 0; overflow: hidden; }
+.attention-card { padding: 0; overflow: hidden; scroll-margin-top: 85px; }
+.tasks-jump { display: none; }
+.kpi-tasks { color: #354dcc; text-underline-offset: 3px; }
+.task-search { margin-bottom: 12px; }
+.task-count { margin-bottom: 10px; }
 .attention-count { min-width: 25px; height: 25px; display: grid; place-items: center; border: 1px solid var(--ink); border-radius: 50%; background: var(--acid); color: var(--ink); font-size: 10px; font-weight: 800; }
 .attention-list { padding: 0 20px 12px; }
 .attention-item { min-height: 72px; display: flex; align-items: center; gap: 11px; border-top: 1px solid var(--border); text-decoration: none; }
@@ -349,17 +379,26 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
 .system-card > p { margin: 13px 2px 0; color: var(--muted); font-size: 11.5px; line-height: 1.6; }
 
 @media (max-width: 1220px) {
-  .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tasks-jump { display: inline-flex; }
   .dashboard-grid { grid-template-columns: 1fr; }
   .right-column { grid-template-columns: 1fr 1fr; }
 }
 
 @media (max-width: 720px) {
-  .dashboard-head { align-items: flex-start; }
-  .head-actions { width: 100%; align-items: stretch; flex-direction: column; }
-  .report-date { order: 2; text-align: center; }
-  .kpi-grid { grid-template-columns: 1fr; }
-  .kpi-card { min-height: 112px; }
+  .dashboard-head { align-items: flex-start; gap: 16px; padding-block: 14px; margin-bottom: 22px; }
+  .head-actions { width: 100%; align-items: stretch; flex-direction: row; gap: 8px; }
+  .head-actions .button { flex: 1; padding-inline: 5px; font-size: 10px; text-align: center; }
+  .report-date, .kpi-icon { display: none; }
+  .kpi-card { min-height: 116px; padding: 14px; }
+  .kpi-card:nth-child(odd) { border-left: none; }
+  .kpi-card:nth-child(n+3) { border-top: 1px solid var(--border); }
+  .kpi-content > span { font-size: 12px; line-height: 1.3; overflow-wrap: anywhere; }
+  .kpi-content > strong { font-size: 26px; }
+  .kpi-content small { margin-top: 6px; font-size: 11.5px; }
+  .workspace-bar { margin-bottom: 16px; }
+  .attention-item strong { font-size: 14px; }
+  .attention-item small { font-size: 12px; }
   .right-column { grid-template-columns: 1fr; }
   .coverage-summary { padding: 18px; align-items: flex-start; flex-direction: column; }
   .score-ring { align-self: center; }

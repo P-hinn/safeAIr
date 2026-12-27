@@ -1,87 +1,113 @@
 <script setup lang="ts">
-const config = useRuntimeConfig()
+import { scanSchema, scanInventorySchema, toolInventorySchema, type ScanJob } from '~/utils/service'
 
-interface ToolInfo {
-  name: string
-  title: string
-  status: string
-  detail: string
-  docs_url: string
+const gateway = useGateway()
+const base = '/api/redteam/v1/'
+const tools = useServiceData(base + 'tools', toolInventorySchema)
+const { data, status, refresh } = useServiceData(base + 'scans', scanInventorySchema)
+const selectedId = ref('')
+const job = shallowRef<ScanJob>()
+const loading = ref(false)
+const error = ref('')
+const labels = { running: 'Läuft', completed: 'Abgeschlossen', failed: 'Fehlgeschlagen' }
+const formatter = new Intl.DateTimeFormat('de-DE', { dateStyle: 'medium', timeStyle: 'short' })
+const running = computed(() => data.value?.scans.some(scan => scan.status === 'running'))
+let controller: AbortController | undefined
+
+function closeJob() {
+  controller?.abort()
+  selectedId.value = ''
+  job.value = undefined
+  error.value = ''
+  loading.value = false
 }
-
-interface ScanJob {
-  id: string
-  tool: string
-  args: string[]
-  status: string
-  started_at: string
-  log_tail?: string
-}
-
-const { data: toolData } = await useFetch<{ tools: ToolInfo[] }>(
-  `${config.public.apiBase}/api/redteam/v1/tools`,
-  { server: false, lazy: true, credentials: 'include' }
-)
-
-const { data: scanData, refresh: refreshScans } = await useFetch<{ scans: ScanJob[] }>(
-  `${config.public.apiBase}/api/redteam/v1/scans`,
-  { server: false, lazy: true, credentials: 'include' }
-)
-
-const selectedJob = ref<ScanJob | null>(null)
 
 async function showJob(id: string) {
-  selectedJob.value = await $fetch<ScanJob>(`${config.public.apiBase}/api/redteam/v1/scans/${id}`, {
-    credentials: 'include'
-  })
+  if (selectedId.value !== id) closeJob()
+  if (loading.value) return
+  const request = controller = new AbortController()
+  selectedId.value = id
+  error.value = ''
+  loading.value = true
+  try {
+    const current = scanSchema.parse(await gateway<unknown>(base + 'scans/' + encodeURIComponent(id), { signal: request.signal }))
+    if (current.id !== id) throw new Error('Das Ergebnis gehört zu einem anderen Prüflauf.')
+    if (!request.signal.aborted) job.value = current
+  } catch (reason) {
+    if (!request.signal.aborted) error.value = serviceError(reason, 'Details konnten nicht geladen werden.')
+  } finally {
+    if (!request.signal.aborted) loading.value = false
+  }
 }
+
+async function reload() {
+  if (status.value === 'pending') return
+  await refresh()
+  if (selectedId.value) await showJob(selectedId.value)
+}
+
+useVisiblePolling(() => {
+  if (running.value || job.value?.status === 'running') void reload()
+}, 10_000)
+onBeforeUnmount(closeJob)
 </script>
 
 <template>
-  <div>
-    <h1>Red Teaming</h1>
-    <p style="color: var(--muted)">
-      Scan-Läufe mit Promptfoo oder Garak. Jobs werden per API aus vordefinierten Presets gestartet
-      (<code>GET /api/redteam/v1/presets</code>, <code>POST /api/redteam/v1/scans</code>) – Beispiele in der Swagger-Dokumentation.
-    </p>
-
-    <div class="card">
-      <h2 style="margin-top: 0">Tools</h2>
-      <ul style="list-style: none; padding: 0">
-        <li
-          v-for="t in toolData?.tools ?? []"
-          :key="t.name"
-          style="display: flex; justify-content: space-between; gap: 1rem; padding: 0.6rem 0; border-top: 1px solid var(--border)"
-        >
-          <span>
-            <a :href="t.docs_url" target="_blank" style="color: var(--accent)">{{ t.title }}</a>
-            <span style="color: var(--muted); font-size: 0.85rem; display: block">{{ t.detail }}</span>
-          </span>
-          <span :style="{ color: t.status === 'ready' ? 'var(--ok)' : 'var(--muted)' }">{{ t.status }}</span>
-        </li>
-      </ul>
-    </div>
-
-    <div class="card" style="margin-top: 1.5rem">
-      <div style="display: flex; justify-content: space-between; align-items: center">
-        <h2 style="margin: 0">Scan-Jobs</h2>
-        <button @click="refreshScans()">Aktualisieren</button>
+  <div class="tool-page">
+    <header class="page-head">
+      <div>
+        <p class="page-kicker">Qualitätssicherung</p>
+        <h1>Red Teaming</h1>
+        <p class="page-description">Sieh dir den Status vorhandener Prüfläufe und die letzten Protokollzeilen an. Laufende Prüfungen werden im sichtbaren Tab alle zehn Sekunden aktualisiert.</p>
       </div>
-      <p v-if="!scanData?.scans?.length" style="color: var(--muted)">Noch keine Jobs.</p>
-      <ul v-else style="list-style: none; padding: 0">
-        <li
-          v-for="s in scanData.scans"
-          :key="s.id"
-          style="display: flex; justify-content: space-between; padding: 0.6rem 0; border-top: 1px solid var(--border); cursor: pointer"
-          @click="showJob(s.id)"
-        >
-          <span>{{ s.tool }} · {{ s.args.join(' ') || '(ohne Argumente)' }}</span>
-          <span :style="{ color: s.status === 'completed' ? 'var(--ok)' : s.status === 'failed' ? 'var(--err)' : 'var(--muted)' }">
-            {{ s.status }}
-          </span>
-        </li>
-      </ul>
-      <pre v-if="selectedJob?.log_tail" class="result">{{ selectedJob.log_tail }}</pre>
-    </div>
+      <button class="button-secondary" :disabled="status === 'pending' || loading" @click="reload">Aktualisieren</button>
+    </header>
+    <section class="tool-stack card">
+      <div class="tool-head">
+        <h2>Prüfläufe</h2>
+        <span class="tool-note" role="status">{{ status === 'pending' ? 'Lade Status …' : running ? 'Prüfung läuft' : '' }}</span>
+      </div>
+      <p v-if="status === 'error'" class="tool-message tool-message--error" role="alert">Die Prüfläufe konnten nicht geladen werden. Bitte aktualisieren.</p>
+      <div v-else-if="data && !data.scans.length" class="tool-empty">
+        <h3>Noch keine Prüfläufe</h3>
+        <p class="tool-note">Hier erscheinen die in dieser Service-Instanz gestarteten Jobs. Nach einem Neustart ist die Liste leer.</p>
+      </div>
+      <div v-for="scan in data?.scans" :key="scan.id" class="scan">
+        <button class="scan-row" :aria-expanded="selectedId === scan.id" @click="selectedId === scan.id ? closeJob() : showJob(scan.id)">
+          <strong>{{ scan.tool }} · {{ scan.preset }}</strong>
+          <time :datetime="scan.started_at">{{ formatter.format(new Date(scan.started_at)) }}</time>
+          <span :class="scan.status">{{ labels[scan.status] }}</span>
+          <span aria-hidden="true">{{ selectedId === scan.id ? '−' : '+' }}</span>
+        </button>
+        <div v-if="selectedId === scan.id">
+          <p v-if="error" role="alert" class="tool-message tool-message--error">{{ error }}</p>
+          <p v-else-if="loading && !job" role="status" class="tool-note">Details werden geladen …</p>
+          <pre v-else-if="job?.log_tail" class="tool-code" tabindex="0">{{ job.log_tail }}</pre>
+          <p v-else class="tool-note">Kein Protokoll vorhanden.</p>
+        </div>
+      </div>
+    </section>
+    <section class="tool-stack card">
+      <div class="tool-head">
+        <h2>Werkzeuge</h2><NuxtLink class="tool-link" to="/tools">Zum Katalog</NuxtLink>
+      </div>
+      <div v-if="tools.status.value === 'error'" class="tool-message tool-message--error" role="alert">
+        Werkzeugliste nicht verfügbar. <button class="button-secondary" @click="tools.refresh()">Erneut versuchen</button>
+      </div>
+      <p v-else-if="!tools.data.value" class="tool-note">Werkzeuge werden geladen …</p>
+      <div v-for="tool in tools.data.value?.tools" :key="tool.name" class="tool-head">
+        <strong>{{ tool.title }}</strong><span class="tool-note">{{ engineStatus(tool.status) }}</span>
+      </div>
+    </section>
   </div>
 </template>
+
+<style scoped>
+.scan { border-top: 1px solid var(--border); }
+.scan-row { display: flex; padding: 14px 0; gap: 12px; align-items: center; flex-wrap: wrap; width: 100%; background: transparent; color: var(--ink); text-align: left; text-transform: none; font-size: 13px; letter-spacing: normal; border: 0; border-radius: 0; }
+.scan-row:hover, .scan-row[aria-expanded=true] { transform: none; background: var(--surface-muted); }
+.scan-row strong { margin-right: auto; }
+.completed { color: var(--ok); }
+.failed { color: var(--err); }
+pre { max-height: 340px; overflow-y: auto; }
+</style>

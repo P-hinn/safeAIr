@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import {
+  Background,
+  Controls,
+  MiniMap,
   ConnectionLineType,
   MarkerType,
   VueFlow,
@@ -7,10 +10,7 @@ import {
   type Edge,
   type Node,
   type NodeDragEvent
-} from '@vue-flow/core'
-import { Background } from '@vue-flow/background'
-import { Controls } from '@vue-flow/controls'
-import { MiniMap } from '@vue-flow/minimap'
+} from '@xyflow/vue'
 import type {
   BusinessProcess,
   ProcessStep,
@@ -42,17 +42,18 @@ const palette: { type: WorkflowNodeType; label: string; hint: string }[] = [
   { type: 'end', label: 'Ende', hint: 'Schließt den Prozess' }
 ]
 
-const nodes = computed<Node<ProcessStep>[]>(() => props.process.steps.map((step) => ({
+const modelNodes = computed<Node<ProcessStep & Record<string, unknown>>[]>(() => props.process.steps.map((step) => ({
   id: step.id,
   type: 'governance',
   position: step.position,
-  data: step,
-  selected: step.id === props.selectedStepId
+  data: { ...step },
+  selected: step.id === props.selectedStepId,
+  deletable: false
 })))
 
 const edgeColor = (condition: string) => condition === 'yes' ? '#168a5b' : condition === 'no' ? '#d64242' : '#8a9aaf'
 
-const edges = computed<Edge[]>(() => props.process.connections.map((connection) => ({
+const modelEdges = computed<Edge[]>(() => props.process.connections.map((connection) => ({
   id: connection.id,
   source: connection.source,
   target: connection.target,
@@ -68,6 +69,13 @@ const edges = computed<Edge[]>(() => props.process.connections.map((connection) 
   labelBgPadding: [5, 3],
   labelBgBorderRadius: 5
 })))
+
+// Vue Flow verwaltet die Auswahl und die Zwischenpositionen während des Ziehens.
+// Beim Loslassen übernimmt das Prozessmodell die endgültige Position.
+const nodes = shallowRef(modelNodes.value)
+const edges = shallowRef(modelEdges.value)
+watch(modelNodes, value => { nodes.value = value })
+watch(modelEdges, value => { edges.value = value })
 
 function handleConnect(connection: Connection) {
   if (!connection.source || !connection.target) return
@@ -90,7 +98,7 @@ function nodeColor(node: Node) {
   const colors: Record<string, string> = {
     trigger: '#168a5b', task: '#94a3b8', ai: '#7557d3', decision: '#d98212', approval: '#246bfd', end: '#d64242'
   }
-  return colors[(node.data as ProcessStep)?.workflowType] ?? '#94a3b8'
+  return colors[String(node.data.workflowType)] ?? '#94a3b8'
 }
 </script>
 
@@ -119,13 +127,13 @@ function nodeColor(node: Node) {
     <div class="flow-canvas">
       <VueFlow
         :key="process.id"
-        :nodes="nodes"
-        :edges="edges"
+        v-model:nodes="nodes"
+        v-model:edges="edges"
         :connection-line-type="ConnectionLineType.SmoothStep"
         :min-zoom="0.35"
         :max-zoom="1.8"
-        :fit-view-on-init="true"
-        :fit-view-on-init-options="{ padding: 0.18, maxZoom: 1 }"
+        :fit-view="true"
+        :fit-view-options="{ padding: 0.18, maxZoom: 1 }"
         :elevate-edges-on-select="true"
         :snap-to-grid="true"
         :snap-grid="[15, 15]"
@@ -139,7 +147,7 @@ function nodeColor(node: Node) {
         <template #node-governance="nodeProps">
           <WorkflowNode v-bind="nodeProps" />
         </template>
-        <Background pattern-color="#dfe6ef" :gap="18" :size="1" />
+        <Background color="#dfe6ef" :gap="18" :size="1" />
         <MiniMap :node-color="nodeColor" :pannable="true" :zoomable="true" position="bottom-right" />
         <Controls position="bottom-left" />
         <div class="canvas-tip">Scrollen zum Zoomen · Ziehen zum Verschieben · Knoten anklicken zum Bearbeiten</div>
@@ -149,10 +157,7 @@ function nodeColor(node: Node) {
 </template>
 
 <style>
-@import '@vue-flow/core/dist/style.css';
-@import '@vue-flow/core/dist/theme-default.css';
-@import '@vue-flow/controls/dist/style.css';
-@import '@vue-flow/minimap/dist/style.css';
+@import '@xyflow/vue/dist/style.css';
 
 .workflow-builder { height: 620px; min-height: 500px; display: grid; grid-template-columns: 205px minmax(0, 1fr); background: #f8fafc; }
 .node-palette { z-index: 3; padding: 16px 12px; border-right: 1px solid var(--border-strong); background: #fff; overflow-y: auto; }
@@ -167,7 +172,7 @@ function nodeColor(node: Node) {
 .safair-flow .vue-flow__node { border: 0; padding: 0; background: transparent; width: auto; box-shadow: none; }
 .safair-flow .vue-flow__node.selected { box-shadow: none; }
 .safair-flow .vue-flow__edge.selected .vue-flow__edge-path { filter: drop-shadow(0 1px 2px rgba(36,107,253,.25)); }
-.safair-flow .vue-flow__edge-label { font-family: 'DM Sans', sans-serif; }
+.safair-flow .vue-flow__edge-label { font-family: 'DM Sans Variable', sans-serif; }
 .safair-flow .vue-flow__controls { overflow: hidden; border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow-sm); }
 .safair-flow .vue-flow__controls-button { width: 27px; height: 27px; border-color: var(--border); color: var(--text); background: #fff; }
 .safair-flow .vue-flow__minimap { width: 125px; height: 78px; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: rgba(255,255,255,.9); box-shadow: var(--shadow-sm); }

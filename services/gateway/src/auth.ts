@@ -33,7 +33,11 @@ function sessionToken(cookieHeader?: string) {
     if (separator < 0) continue
     const name = cookie.slice(0, separator).trim()
     if (name !== sessionCookie) continue
-    return decodeURIComponent(cookie.slice(separator + 1).trim())
+    try {
+      return decodeURIComponent(cookie.slice(separator + 1).trim())
+    } catch {
+      return undefined
+    }
   }
   return undefined
 }
@@ -43,7 +47,7 @@ export function hasValidSession(cookieHeader?: string) {
   if (!token || !protectionConfigured()) return false
 
   const [payload, suppliedSignature, extra] = token.split('.')
-  if (!payload || !suppliedSignature || extra || !safeEqual(signature(payload), suppliedSignature)) return false
+  if (!payload || !suppliedSignature || extra !== undefined || !safeEqual(signature(payload), suppliedSignature)) return false
 
   try {
     const expiresAt = Number(Buffer.from(payload, 'base64url').toString('utf8'))

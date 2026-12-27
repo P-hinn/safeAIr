@@ -2,7 +2,7 @@
 
 import importlib.util
 
-from .base import EngineInfo, PiiFinding
+from .base import EngineInfo, PiiFinding, mask_by_findings
 
 _INSTALLED = importlib.util.find_spec("scrubadub") is not None
 
@@ -42,5 +42,4 @@ class ScrubadubEngine:
 
     def anonymize(self, text: str, language: str) -> tuple[str, list[PiiFinding]]:
         findings = self.analyze(text, language)
-        cleaned = self._scrubber().clean(text)
-        return cleaned, findings
+        return mask_by_findings(text, findings), findings

@@ -10,6 +10,7 @@ Engines:
 """
 
 import importlib.util
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -82,6 +83,10 @@ class LlmGuardEngine:
 
 
 def _llm_guard_result(valid: dict, scores: dict) -> ScanResult:
+    if not valid or valid.keys() != scores.keys() or not all(isinstance(value, bool) for value in valid.values()):
+        raise ValueError("Unvollständige Bewertung von LLM Guard.")
+    if any(not math.isfinite(score) or score < -1 or score > 1 for score in scores.values()):
+        raise ValueError("Ungültige Bewertung von LLM Guard.")
     triggered = [
         {"category": "llm-guard", "rule": name, "score": round(scores[name], 3)}
         for name, ok in valid.items()
@@ -89,7 +94,7 @@ def _llm_guard_result(valid: dict, scores: dict) -> ScanResult:
     ]
     return ScanResult(
         valid=all(valid.values()),
-        risk_score=round(max(scores.values(), default=0.0), 3),
+        risk_score=round(max(0.0, max(scores.values())), 3),
         triggered=triggered,
         engine="llm-guard",
     )
@@ -157,7 +162,7 @@ class NemoGuardrailsEngine:
         return ScanResult(
             valid=not blocked,
             risk_score=1.0 if blocked else 0.0,
-            triggered=[{"category": "nemo", "rule": "rails", "response": content[:200]}] if blocked else [],
+            triggered=[{"category": "nemo", "rule": "rails"}] if blocked else [],
             engine=self.name,
         )
 
@@ -215,11 +220,13 @@ class LakeraEngine:
         )
         response.raise_for_status()
         data = response.json()
-        flagged = bool(data.get("flagged", False))
+        flagged = data.get("flagged")
+        if not isinstance(flagged, bool):
+            raise ValueError("Ungültige Lakera-Antwort.")
         return ScanResult(
             valid=not flagged,
             risk_score=1.0 if flagged else 0.0,
-            triggered=[{"category": "lakera", "rule": "guard", "payload": data}] if flagged else [],
+            triggered=[{"category": "lakera", "rule": "guard"}] if flagged else [],
             engine=self.name,
         )
 

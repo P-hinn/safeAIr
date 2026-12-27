@@ -9,6 +9,7 @@ Llama Guard antwortet mit "safe" oder "unsafe" plus den verletzten Kategorien
 """
 
 import os
+import re
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -37,7 +38,7 @@ CATEGORY_LABELS = {
 
 
 def _ollama_url() -> str:
-    return os.environ.get("OLLAMA_URL", "").rstrip("/")
+    return os.environ.get("OLLAMA_URL", "").strip().rstrip("/")
 
 
 def _model() -> str:
@@ -45,7 +46,7 @@ def _model() -> str:
 
 
 class ModerateRequest(BaseModel):
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=100_000, pattern=r"\S")
     role: str = Field(default="user", pattern="^(user|assistant)$")
 
 
@@ -96,22 +97,28 @@ def moderate(req: ModerateRequest):
             timeout=60.0,
         )
         response.raise_for_status()
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail={"error": {"code": "ollama_error", "message": str(e)}})
+        raw = response.json()["message"]["content"]
+        if not isinstance(raw, str):
+            raise ValueError("Ungültige Modellantwort")
+        raw = raw.strip()
+        verdict = re.fullmatch(r"(safe|unsafe)(?:[\s,:]+(S\d+(?:[\s,]+S\d+)*))?", raw, re.IGNORECASE)
+        if not verdict or (verdict[1].lower() == "safe" and verdict[2]):
+            raise ValueError("Keine eindeutige Klassifikation")
+    except httpx.HTTPError as error:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": {"code": "ollama_error", "message": "Ollama konnte die Anfrage nicht bearbeiten. Bitte Verbindung und Modell prüfen."}},
+        ) from error
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": {"code": "invalid_verdict", "message": "Llama Guard hat keine eindeutige Klassifikation geliefert."}},
+        ) from error
 
-    raw = (response.json().get("message", {}).get("content", "") or "").strip()
-    lines = [line.strip() for line in raw.splitlines() if line.strip()]
-    is_safe = bool(lines) and lines[0].lower() == "safe"
-    categories = []
-    if not is_safe and len(lines) > 1:
-        categories = [
-            {"code": code, "label": CATEGORY_LABELS.get(code, "Unknown")}
-            for code in lines[1].replace(" ", "").split(",")
-            if code
-        ]
+    codes = dict.fromkeys(re.findall(r"S\d+", (verdict[2] or "").upper()))
     return {
-        "safe": is_safe,
-        "categories": categories,
+        "safe": verdict[1].lower() == "safe",
+        "categories": [{"code": code, "label": CATEGORY_LABELS.get(code, "Unknown")} for code in codes],
         "model": _model(),
         "raw": raw[:500],
     }

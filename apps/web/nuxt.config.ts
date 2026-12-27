@@ -1,6 +1,7 @@
 export default defineNuxtConfig({
   compatibilityDate: '2026-07-17',
-  devtools: { enabled: true },
+  devtools: { enabled: false },
+  css: ['~/assets/css/workspace.css'],
   app: {
     head: {
       meta: [

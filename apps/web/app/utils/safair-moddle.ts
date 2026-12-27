@@ -20,6 +20,11 @@ const safairModdle = {
       ]
     },
     {
+      name: 'GovernedConnection',
+      extends: ['bpmn:SequenceFlow'],
+      properties: [{ name: 'condition', isAttr: true, type: 'String' }]
+    },
+    {
       name: 'GovernedProcess',
       extends: ['bpmn:Process'],
       properties: [

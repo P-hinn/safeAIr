@@ -23,7 +23,19 @@ export async function registerApiDocumentation(app: FastifyInstance) {
 
   await app.register(swaggerUi, {
     routePrefix: '/docs',
-    staticCSP: true,
+    // Swagger wird komplett vom Gateway ausgeliefert. Ein pauschales
+    // upgrade-insecure-requests lässt WebKit lokale HTTP-Assets über TLS laden.
+    staticCSP: {
+      'default-src': "'self'",
+      'base-uri': "'self'",
+      'frame-ancestors': "'self'",
+      'object-src': "'none'",
+      'script-src': "'self'",
+      'script-src-attr': "'none'",
+      'style-src': "'self'",
+      'img-src': "'self' data:",
+      'font-src': "'self' data:"
+    },
     validatorUrl: false,
     uiConfig: {
       deepLinking: true,

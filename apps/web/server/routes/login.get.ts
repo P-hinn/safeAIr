@@ -38,7 +38,7 @@ export default defineEventHandler(async (event) => {
       ? 'Das Passwort ist nicht korrekt.'
       : ''
   const configurationError = !protectionConfigured()
-    ? 'Der Schutz ist noch nicht konfiguriert. Setze SITE_PASSWORD mit mindestens 12 Zeichen.'
+    ? 'Der Schutz ist noch nicht konfiguriert. Setze SITE_PASSWORD mit mindestens 12 Zeichen und SESSION_SECRET mit mindestens 32 Zeichen.'
     : ''
 
   return `<!doctype html>
@@ -70,7 +70,7 @@ export default defineEventHandler(async (event) => {
       <div class="panel-code"><span>Secure Access</span><span>01 / 01</span></div>
       <h2>Workspace öffnen.</h2>
       <p>Bitte gib das zentrale Zugangspasswort ein.</p>
-      ${error || configurationError ? `<div class="message">${escapeHtml(error || configurationError)}</div>` : ''}
+      ${error || configurationError ? `<div role="alert" class="message">${escapeHtml(error || configurationError)}</div>` : ''}
       ${protectionConfigured() ? `<form method="post" action="/auth/login">
         <input type="hidden" name="next" value="${escapeHtml(next)}">
         <label class="field"><span>Passwort</span><input name="password" type="password" autocomplete="current-password" required autofocus></label>

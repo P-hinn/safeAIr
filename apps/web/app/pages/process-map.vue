@@ -1,17 +1,21 @@
 <script setup lang="ts">
-import type { DataFlow, DataFlowAiRole, DataFlowControlStatus, DataFlowDirection, DataSensitivity, ExecutionMode, LandscapeLayer, ProcessRelationType, ProcessStep, WorkflowNodeType, WorkflowPosition } from '~/composables/useProcessMap'
-import { calculateProcessMetrics, dataFlowIssues, isAiDataFlowStep } from '~/composables/useProcessMap'
-import { createBpmn, parseBpmn } from '~/utils/bpmn'
+import type { DataFlow, DataFlowAiRole, DataFlowControlStatus, DataFlowDirection, DataSensitivity, ExecutionMode, LandscapeLayer, ProcessRelationType, ProcessStep } from '~/composables/useProcessMap'
+import { calculateProcessMetrics, dataFlowIssues, governanceIssues, isAiDataFlowStep, isBpmnActivity } from '~/composables/useProcessMap'
+import { createBpmn, exportBpmnDocument, parseBpmn } from '~/utils/bpmn'
 import { layoutBpmnXml } from '~/utils/bpmnLayout'
 import { materializeAiDraft, type AiProcessDraft } from '~/utils/processDraft'
 
+definePageMeta({ scrollToTop: to => !to.query.step && !to.query.flow })
 const route = useRoute()
-const config = useRuntimeConfig()
+const gateway = useGateway()
+const router = useRouter()
 const {
   processes,
   dataFlows,
   dataFlowGaps,
   demoPreset,
+  storageLoaded,
+  storageProblem,
   metrics,
   tools,
   toggleTool,
@@ -19,30 +23,36 @@ const {
   updateDataFlow,
   removeDataFlow,
   addProcess,
-  addWorkflowStep,
-  addConnection,
-  removeConnection,
-  removeStep,
-  updateStepPosition,
+  removeProcess,
   addImportedProcesses,
   getBpmnDocument,
   setBpmnDocument,
   updateProcessesFromDocument,
   addProcessRelation,
   removeProcessRelation,
-  resetProcesses,
   loadDemoPreset,
   markCustom
 } = useProcessMap()
 
-const queryProcess = typeof route.query.process === 'string' ? route.query.process : ''
-const selectedProcessId = ref(processes.value.some((process) => process.id === queryProcess) ? queryProcess : processes.value[0]?.id ?? '')
-const viewMode = ref<'landscape' | 'workflow'>(queryProcess ? 'workflow' : 'landscape')
+const selectedProcessId = ref('')
+const viewMode = ref<'landscape' | 'workflow'>('landscape')
+const stepPanel = ref<HTMLElement>()
+const processHero = ref<HTMLElement>()
+const flowPanel = ref<HTMLElement>()
+const layoutBusy = ref(false)
+let layoutRequest: AbortController | undefined
+const micPending = ref(false)
+let aiRequest: AbortController | undefined
+let microphoneSession = 0
 const governanceView = ref<'dataflows' | 'responsibility'>('dataflows')
 const selectedStepId = ref('')
 const selectedEdgeId = ref('')
 const toolFilter = ref('Alle')
 const processTour = ref<{ start: () => void }>()
+const vModal = {
+  mounted: (element: HTMLDialogElement) => element.showModal(),
+  beforeUnmount: (element: HTMLDialogElement) => element.close()
+}
 const createOpen = ref(false)
 const newProcessName = ref('')
 const newProcessOwner = ref('')
@@ -82,7 +92,6 @@ const newFlowOwner = ref('')
 const newFlowControlStatus = ref<DataFlowControlStatus>('review_required')
 const selectedProcessFlowId = ref('')
 let noticeTimer: ReturnType<typeof setTimeout> | undefined
-let processTourTimer: number | undefined
 let mediaRecorder: MediaRecorder | undefined
 let mediaStream: MediaStream | undefined
 let recordingTimer: ReturnType<typeof setInterval> | undefined
@@ -182,10 +191,9 @@ const selectedStep = computed(() => selectedProcess.value?.steps.find((step) => 
 const selectedEdge = computed(() => selectedProcess.value?.connections.find((edge) => edge.id === selectedEdgeId.value))
 const selectedMetrics = computed(() => selectedProcess.value ? calculateProcessMetrics([selectedProcess.value]) : calculateProcessMetrics([]))
 const selectedDocument = computed(() => getBpmnDocument(selectedProcess.value))
-const selectedBpmnXml = computed(() => {
-  if (!selectedProcess.value) return ''
-  return selectedDocument.value?.xml || createBpmn([selectedProcess.value])
-})
+const initialXml = shallowRef('')
+const selectedBpmnXml = computed(() => selectedDocument.value?.xml || initialXml.value)
+const sharedDocument = computed(() => !!selectedDocument.value && selectedDocument.value.processRefs.length > 1)
 const categories = computed(() => ['Alle', ...new Set(tools.map((tool) => tool.category))])
 const filteredTools = computed(() => toolFilter.value === 'Alle' ? tools : tools.filter((tool) => tool.category === toolFilter.value))
 
@@ -196,11 +204,7 @@ const executionModeMeta: Record<ExecutionMode, { label: string; shortLabel: stri
   ai_autonomous: { label: 'KI-autonom', shortLabel: 'KI AUTO' }
 }
 
-function isActivityStep(step: ProcessStep) {
-  return /(?:Task|SubProcess|CallActivity)$/.test(step.bpmnElementType)
-}
-
-const designerActivities = computed(() => selectedProcess.value?.steps.filter(isActivityStep) ?? [])
+const designerActivities = computed(() => selectedProcess.value?.steps.filter(isBpmnActivity) ?? [])
 const designerExecutionCounts = computed(() => designerActivities.value.reduce<Record<ExecutionMode, number>>((counts, step) => {
   counts[step.executionMode] += 1
   return counts
@@ -212,13 +216,8 @@ function activityTypeLabel(step: ProcessStep) {
 
 function openDesignerStep(id: string) {
   selectStep(id)
-  nextTick(() => {
-    bpmnDesigner.value?.selectElement(id)
-    if (designerFullscreen.value) window.setTimeout(() => bpmnDesigner.value?.fitView(), 180)
-  })
+  nextTick(() => bpmnDesigner.value?.selectElement(id))
 }
-
-const selectedCoverage = computed(() => selectedMetrics.value.aiShare)
 
 const selectedProcessFlows = computed(() => dataFlows.value.filter((flow) =>
   flow.sourceProcessId === selectedProcessId.value || flow.targetProcessId === selectedProcessId.value
@@ -227,8 +226,12 @@ const selectedProcessGaps = computed(() => dataFlowGaps.value.filter((gap) => ga
 const selectedProcessExternalFlows = computed(() => selectedProcessFlows.value.filter((flow) => flow.isExternal).length)
 const selectedProcessOpenFlows = computed(() => selectedProcessFlows.value.filter((flow) => dataFlowIssues(flow).length || flow.controlStatus !== 'covered').length)
 const selectedProcessFlow = computed(() => selectedProcessFlows.value.find((flow) => flow.id === selectedProcessFlowId.value))
+const flowSourceActivities = computed(() => {
+  const source = processes.value.find(process => process.id === selectedProcessFlow.value?.sourceProcessId)
+  return source?.steps.filter(step => isBpmnActivity(step) || step.id === selectedProcessFlow.value?.sourceStepId) ?? []
+})
 const selectedStepFlows = computed(() => selectedStep.value
-  ? selectedProcessFlows.value.filter((flow) => flow.sourceStepId === selectedStep.value?.id)
+  ? selectedProcessFlows.value.filter((flow) => flow.sourceProcessId === selectedProcessId.value && flow.sourceStepId === selectedStep.value?.id)
   : [])
 const selectedProcessFlowGroups = computed(() => [
   { id: 'input', label: 'Input', flows: selectedProcessFlows.value.filter((flow) => flow.direction !== 'internal' && (flow.direction === 'inbound' || flow.aiRole === 'ai_input' || flow.aiRole === 'retrieval_context')) },
@@ -261,7 +264,7 @@ function dataFlowToolLabel(flow: DataFlow) {
 }
 
 function dataFlowProcessLabel(id?: string) {
-  return processes.value.find((process) => process.id === id)?.name || 'Externes System'
+  return processes.value.find((process) => process.id === id)?.name || 'Ziel offen'
 }
 
 function targetProcesses(sourceProcessId: string) {
@@ -269,9 +272,9 @@ function targetProcesses(sourceProcessId: string) {
 }
 
 function stepFlowIssues(stepId: string) {
-  return selectedProcessFlows.value
-    .filter((flow) => flow.sourceStepId === stepId)
-    .flatMap(dataFlowIssues)
+  return [...new Set(selectedProcessFlows.value
+    .filter((flow) => flow.sourceProcessId === selectedProcessId.value && flow.sourceStepId === stepId)
+    .flatMap(dataFlowIssues))]
 }
 
 function updateFlowStringList(flow: DataFlow, field: 'dataCategories' | 'linkedPolicyIds' | 'linkedGuardrailIds', value: string) {
@@ -299,32 +302,133 @@ function createFlowForStep(step: ProcessStep) {
     linkedGuardrailIds: [],
     monitoringStatus: 'not_connected'
   })
-  if (flow) selectedProcessFlowId.value = flow.id
+  if (flow) void focusFlow(flow.id)
 }
 
 watch(selectedProcess, (process) => {
+  layoutRequest?.abort()
   selectedStepId.value = ''
   selectedEdgeId.value = ''
   selectedProcessFlowId.value = selectedProcessFlows.value[0]?.id ?? ''
   processPickerName.value = process?.name ?? ''
+  lastLayoutXml.value = ''
+  initialXml.value = process && !selectedDocument.value ? createBpmn([process]) : ''
 }, { immediate: true })
 
-let governanceTimer: ReturnType<typeof setTimeout> | undefined
-watch(selectedStep, (step) => {
-  if (!step) return
+// Bei einer Auswahl oder Rückmeldung des Modelers kein neues Kommando auslösen.
+watch(selectedStep, (step, previous) => {
+  if (!step || step !== previous) return
   markCustom()
-  clearTimeout(governanceTimer)
-  governanceTimer = setTimeout(() => bpmnDesigner.value?.updateGovernance(step), 180)
+  bpmnDesigner.value?.updateGovernance(step)
+}, { deep: true })
+watch(selectedEdge, (edge, previous) => {
+  if (!edge || edge !== previous) return
+  markCustom()
+  bpmnDesigner.value?.updateConnection(edge)
 }, { deep: true })
 
-watch(newRelationSource, (sourceId) => {
-  if (newRelationTarget.value !== sourceId) return
-  newRelationTarget.value = processes.value.find((process) => process.id !== sourceId)?.id ?? ''
+async function flushDesigner() {
+  await nextTick()
+  await bpmnDesigner.value?.flushChanges()
+}
+
+async function focusStep(id: string) {
+  openDesignerStep(id)
+  await nextTick()
+  stepPanel.value?.focus({ preventScroll: true })
+  stepPanel.value?.scrollIntoView({ block: 'start', inline: 'nearest' })
+}
+
+async function focusFlow(id: string) {
+  governanceView.value = 'dataflows'
+  selectedProcessFlowId.value = id
+  await nextTick()
+  flowPanel.value?.focus({ preventScroll: true })
+  flowPanel.value?.scrollIntoView({ block: 'start', inline: 'nearest' })
+}
+
+function resetView() {
+  selectedProcessId.value = processes.value[0]?.id ?? ''
+  selectedStepId.value = ''
+  selectedEdgeId.value = ''
+  viewMode.value = 'landscape'
+  if (route.query.process) void router.replace({ path: route.path })
+}
+
+watch([
+  storageLoaded, () => route.query.process, () => route.query.step, () => route.query.flow, () => route.query.handoff
+], async ([loaded, processId, stepId, flowId, handoffId]) => {
+  if (!loaded) return
+  if (!processId) {
+    selectedProcessId.value = selectedProcess.value?.id ?? processes.value[0]?.id ?? ''
+    viewMode.value = 'landscape'
+    return
+  }
+  const process = processes.value.find(item => item.id === processId)
+  if (!process) {
+    showNotice('error', 'Prozess nicht gefunden', 'Dieser Prozess ist in der aktuellen lokalen Karte nicht vorhanden.')
+    resetView()
+    return
+  }
+  selectedProcessId.value = process.id
+  viewMode.value = 'workflow'
+  await nextTick()
+  if (flowId && typeof flowId === 'string') {
+    if (selectedProcessFlows.value.some(flow => flow.id === flowId)) await focusFlow(flowId)
+    else showNotice('error', 'Datenfluss nicht gefunden', 'Bitte wähle einen Datenfluss im Register.')
+  } else if (stepId && typeof stepId === 'string') {
+    if (!process.steps.some(step => step.id === stepId)) {
+      showNotice('error', 'Schritt nicht gefunden', 'Bitte wähle eine Aktivität in der Ablaufübersicht.')
+      return
+    }
+    await focusStep(stepId)
+  } else if (typeof handoffId === 'string') {
+    const transfer = process.relations.find(relation => relation.id === handoffId && relation.type === 'handoff')
+    const existing = transfer && dataFlows.value.find(flow => flow.sourceProcessId === process.id && flow.targetProcessId === transfer.targetId)
+    if (existing) {
+      await router.replace({ path: route.path, query: { process: process.id, flow: existing.id } })
+      return
+    }
+    // Ein Direktlink füllt nur das Formular aus. Erst das Absenden legt den Datenfluss an.
+    if (transfer) {
+      openRelationModal('data')
+      newRelationTarget.value = transfer.targetId
+      newRelationLabel.value = transfer.label
+      newFlowDirection.value = 'internal'
+    } else {
+      showNotice('error', 'Übergabe nicht gefunden', 'Diese Verknüpfung ist in der aktuellen Karte nicht vorhanden.')
+    }
+    await router.replace({ path: route.path, query: { process: process.id } })
+  }
+}, { immediate: true })
+
+watch(newRelationSource, (sourceId, previousId) => {
+  const previous = processes.value.find(process => process.id === previousId)
+  const source = processes.value.find(process => process.id === sourceId)
+  if (newFlowOwner.value === previous?.owner) newFlowOwner.value = source?.owner ?? ''
+  if (newFlowSourceSystem.value === previous?.name) newFlowSourceSystem.value = source?.name ?? ''
+  if (newRelationTarget.value === sourceId) {
+    newRelationTarget.value = processes.value.find(process => process.id !== sourceId)?.id ?? ''
+  }
+})
+
+const relationIncomplete = computed(() => {
+  if (!newRelationSource.value) return true
+  const validTarget = newRelationTarget.value && newRelationTarget.value !== newRelationSource.value
+  return newRelationType.value === 'data'
+    ? (newFlowExternal.value || !validTarget) && !newFlowTargetSystem.value.trim()
+    : !validTarget
 })
 
 function selectProcess(id: string) {
+  if (!id) return
   selectedProcessId.value = id
   viewMode.value = 'workflow'
+  void router.replace({ path: route.path, query: { process: id } })
+  nextTick(() => {
+    processHero.value?.focus({ preventScroll: true })
+    processHero.value?.scrollIntoView({ block: 'start' })
+  })
 }
 
 function openNewProcess() {
@@ -337,13 +441,13 @@ function openNewProcess() {
 
 function createProcess() {
   if (!newProcessName.value.trim()) return
-  selectedProcessId.value = addProcess(
+  const id = addProcess(
     newProcessName.value.trim(),
     newProcessOwner.value.trim(),
     newProcessLayer.value,
     newProcessDomain.value.trim()
   )
-  viewMode.value = 'workflow'
+  selectProcess(id)
   createOpen.value = false
 }
 
@@ -365,78 +469,98 @@ async function handleBpmnImport(event: Event) {
   try {
     const result = parseBpmn(await file.text())
     const importedIds = addImportedProcesses(result.processes, result.document)
-    selectedProcessId.value = importedIds[0] ?? selectedProcessId.value
-    viewMode.value = 'landscape'
-    const warningText = result.warnings.length ? ` ${result.warnings.length} Hinweis(e) beim Import.` : ''
-    showNotice('success', 'BPMN erfolgreich importiert', `${result.processes.length} Prozess(e) aus „${file.name}“ zur Landschaft hinzugefügt.${warningText}`)
+    if (importedIds.length === 1) selectProcess(importedIds[0]!)
+    else resetView()
+    const count = importedIds.length === 1 ? 'Ein Prozess' : `${importedIds.length} Prozesse`
+    const warning = result.warnings.length ? ` ${result.warnings[0]}` : ''
+    const remaining = result.warnings.length - 1
+    const more = remaining > 0 ? ` (+${remaining} weitere)` : ''
+    showNotice('success', 'BPMN erfolgreich importiert', `${count} aus „${file.name}“ hinzugefügt.${warning}${more}`)
   } catch (error) {
     showNotice('error', 'BPMN-Import fehlgeschlagen', error instanceof Error ? error.message : 'Die Datei konnte nicht verarbeitet werden.')
   }
 }
 
-function exportBpmnFile() {
+async function exportBpmnFile() {
   try {
+    await flushDesigner()
     const exportedProcesses = viewMode.value === 'workflow' && selectedProcess.value ? [selectedProcess.value] : processes.value
-    const xml = exportedProcesses.length === 1 && selectedDocument.value
-      ? selectedDocument.value.xml
+    const nativeDocument = exportedProcesses.length === 1 ? getBpmnDocument(exportedProcesses[0]) : undefined
+    const members = nativeDocument ? processes.value.filter(p => p.bpmnDocumentId === nativeDocument.id) : []
+    const xml = nativeDocument
+      ? exportBpmnDocument(nativeDocument.xml, members)
       : createBpmn(exportedProcesses)
     const contextName = exportedProcesses.length === 1 ? exportedProcesses[0]?.name ?? 'prozess' : 'prozesslandschaft'
     const fileName = `${contextName.toLowerCase().replace(/[^a-z0-9äöüß]+/gi, '-').replace(/^-|-$/g, '') || 'prozesslandschaft'}.bpmn`
-    const url = URL.createObjectURL(new Blob([xml], { type: 'application/xml;charset=utf-8' }))
-    const link = document.createElement('a')
-    link.href = url
-    link.download = fileName
-    link.click()
-    URL.revokeObjectURL(url)
-    showNotice('success', 'BPMN exportiert', `${exportedProcesses.length} Prozess(e) wurden inklusive Workflow-Positionen und Governance-Daten exportiert.`)
+    downloadText(fileName, xml, 'application/xml')
+    showNotice('success', 'BPMN exportiert', nativeDocument
+      ? 'Das zugehörige BPMN-Dokument wurde mit der aktuellen Governance exportiert.'
+      : 'Die Prozessübersicht wurde als BPMN exportiert. Die JSON-Sicherung enthält auch Originaldokumente und Datenflüsse.')
   } catch (error) {
     showNotice('error', 'BPMN-Export fehlgeschlagen', error instanceof Error ? error.message : 'Der Export konnte nicht erstellt werden.')
   }
 }
 
 function handleBpmnSelection(id: string) {
-  if (!selectedProcess.value?.steps.some((step) => step.id === id)) return
-  selectStep(id)
+  if (selectedProcess.value?.steps.some(step => step.id === id)) selectStep(id)
+  else if (selectedProcess.value?.connections.some(edge => edge.id === id)) selectEdge(id)
 }
 
-function handleBpmnChange(xml: string) {
-  if (!selectedProcess.value) return
-  const document = setBpmnDocument(selectedProcess.value, xml)
+function handleBpmnChange(xml: string, processId = selectedProcessId.value) {
+  const process = processes.value.find(item => item.id === processId)
+  if (!process) return
   try {
-    const parsed = parseBpmn(xml)
+    const parsed = parseBpmn(xml, { allowEmpty: true })
+    const document = setBpmnDocument(process, xml, parsed.document.processRefs)
     updateProcessesFromDocument(document.id, parsed.processes)
+    if (process === selectedProcess.value) lastLayoutXml.value = ''
   } catch (error) {
     showNotice('error', 'BPMN konnte nicht synchronisiert werden', error instanceof Error ? error.message : 'Bitte prüfe das Diagramm.')
   }
 }
 
-async function tidyProcess() {
-  if (!selectedProcess.value) return
+async function tidyProcess(undo = false) {
+  const process = selectedProcess.value
+  const designer = bpmnDesigner.value
+  if (!process || !designer || layoutBusy.value) return
+  const request = new AbortController()
+  layoutRequest = request
+  layoutBusy.value = true
   try {
-    const current = await bpmnDesigner.value?.currentXml() || selectedBpmnXml.value
-    lastLayoutXml.value = current
-    const arranged = await layoutBpmnXml(current)
-    await bpmnDesigner.value?.importXml(arranged)
-    handleBpmnChange(arranged)
-    showNotice('success', 'Prozess aufgeräumt', 'Der BPMN-Fluss wurde links nach rechts geordnet. Über „Rückgängig“ kannst du die Originalgeometrie wiederherstellen.')
+    await flushDesigner()
+    if (request.signal.aborted) return
+    const before = selectedBpmnXml.value
+    const current = await designer.currentXml()
+    const arranged = undo ? lastLayoutXml.value : await layoutBpmnXml(current, process.bpmnProcessRef || process.id, request.signal)
+    if (request.signal.aborted || designer !== bpmnDesigner.value || !arranged) return
+    await flushDesigner()
+    if (request.signal.aborted || designer !== bpmnDesigner.value) return
+    if (before !== selectedBpmnXml.value) {
+      showNotice('error', 'Diagramm geändert', 'Bitte starte das Aufräumen für die aktuelle Version erneut.')
+      return
+    }
+    if (!await designer.importXml(arranged) || designer !== bpmnDesigner.value) return
+    handleBpmnChange(arranged, process.id)
+    if (!undo) lastLayoutXml.value = current
+    showNotice('success', undo ? 'Layout wiederhergestellt' : 'Prozess aufgeräumt',
+      undo ? 'Das Diagramm entspricht dem Stand vor dem Aufräumen.' : 'Das Layout lässt sich bis zur nächsten Änderung rückgängig machen.')
   } catch (error) {
-    showNotice('error', 'Aufräumen fehlgeschlagen', error instanceof Error ? error.message : 'Das Diagramm konnte nicht angeordnet werden.')
+    if (request.signal.aborted) return
+    showNotice('error', 'Layout fehlgeschlagen', error instanceof Error ? error.message : 'Das Diagramm konnte nicht angeordnet werden.')
+  } finally {
+    layoutRequest = undefined
+    layoutBusy.value = false
   }
-}
-
-async function undoTidyProcess() {
-  if (!lastLayoutXml.value) return
-  const xml = lastLayoutXml.value
-  lastLayoutXml.value = ''
-  await bpmnDesigner.value?.importXml(xml)
-  handleBpmnChange(xml)
-  showNotice('success', 'Originalgeometrie wiederhergestellt', 'Pools, Lanes, Positionen und Kanten-Wegpunkte entsprechen wieder dem Stand vor dem Aufräumen.')
 }
 
 async function toggleDesignerFullscreen() {
   if (!designerWorkspace.value) return
-  if (document.fullscreenElement) await document.exitFullscreen()
-  else await designerWorkspace.value.requestFullscreen()
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else await designerWorkspace.value.requestFullscreen()
+  } catch {
+    showNotice('error', 'Vollbild nicht verfügbar', 'Dieser Browser erlaubt für den Designer keinen Vollbildmodus.')
+  }
 }
 
 function syncFullscreenState() {
@@ -451,15 +575,21 @@ function chooseProcessByName() {
 
 function changeDemoPreset(event: Event) {
   const value = (event.target as HTMLSelectElement).value as 'compact' | 'complex'
-  ;(event.target as HTMLSelectElement).value = demoPreset.value === 'custom' ? '' : demoPreset.value
-  if ((demoPreset.value === 'custom' || processes.value.length) && !confirm(`Aktuelle Prozessdaten ersetzen und die ${value === 'complex' ? 'komplexe' : 'kompakte'} Demo laden?`)) return
+  const picker = event.target as HTMLSelectElement
+  picker.value = ''
+  if (processes.value.length && !confirm(`Alle Prozesse und Datenflüsse durch die ${value === 'complex' ? 'komplexe' : 'kompakte'} Demo ersetzen? Sichere deine Karte bei Bedarf zuerst.`)) return
   loadDemoPreset(value)
-  selectedProcessId.value = processes.value[0]?.id ?? ''
-  viewMode.value = 'landscape'
+  resetView()
 }
 
-function apiErrorMessage(payload: any, fallback: string) {
-  return payload?.detail?.error?.message || payload?.error?.message || payload?.message || fallback
+function deleteProcess() {
+  const process = selectedProcess.value
+  if (!process) return
+  const detail = sharedDocument.value ? ' Der Prozess bleibt im gemeinsamen BPMN-Originaldokument enthalten.' : ''
+  if (!confirm(`„${process.name}“ mit allen Verknüpfungen und ${selectedProcessFlows.value.length} Datenflüssen aus der Karte löschen?${detail}`)) return
+  removeProcess(process.id)
+  resetView()
+  showNotice('success', 'Prozess entfernt', `„${process.name}“ wurde aus der Karte entfernt.`)
 }
 
 function openAiGenerator() {
@@ -484,35 +614,43 @@ async function transcribeRecording(blob: Blob) {
     aiError.value = 'Die Sprachnotiz ist größer als 20 MB. Bitte nimm eine kürzere Notiz auf.'
     return
   }
+  const request = aiRequest = new AbortController()
   aiTranscribing.value = true
   aiError.value = ''
   try {
     const form = new FormData()
     const extension = blob.type.includes('mp4') ? 'mp4' : 'webm'
     form.append('audio', blob, `prozess-sprachnotiz.${extension}`)
-    const response = await fetch(`${config.public.apiBase}/api/orchestrator/v1/audio/transcriptions`, {
-      method: 'POST', credentials: 'include', body: form
+    const payload = await gateway<{ text: string }>('/api/orchestrator/v1/audio/transcriptions', {
+      method: 'POST', body: form, signal: request.signal, timeout: 180_000
     })
-    const payload = await response.json()
-    if (!response.ok) throw new Error(apiErrorMessage(payload, 'Die Sprachnotiz konnte nicht transkribiert werden.'))
-    const transcript = String(payload.text || '').trim()
+    if (request.signal.aborted) return
+    const transcript = payload.text.trim()
     aiDescription.value = aiDescription.value.trim() ? `${aiDescription.value.trim()}\n\n${transcript}` : transcript
   } catch (error) {
-    aiError.value = error instanceof Error ? error.message : 'Die Sprachnotiz konnte nicht transkribiert werden.'
+    if (!request.signal.aborted) aiError.value = serviceError(error, 'Die Sprachnotiz konnte nicht transkribiert werden.')
   } finally {
-    aiTranscribing.value = false
+    if (aiRequest === request) aiTranscribing.value = false
     recordingChunks = []
   }
 }
 
 async function startRecording() {
+  if (micPending.value || aiRecording.value || aiGenerating.value || aiTranscribing.value) return
+  const session = ++microphoneSession
   aiError.value = ''
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
     aiError.value = 'Sprachaufnahme wird von diesem Browser nicht unterstützt.'
     return
   }
   try {
-    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    micPending.value = true
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    if (session !== microphoneSession || !aiOpen.value) {
+      stream.getTracks().forEach(track => track.stop())
+      return
+    }
+    mediaStream = stream
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
       ? 'audio/webm;codecs=opus'
       : MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : ''
@@ -533,10 +671,13 @@ async function startRecording() {
       if (aiRecordingSeconds.value >= 300) stopRecording()
     }, 1000)
   } catch (error) {
+    if (session !== microphoneSession) return
     releaseRecording()
     aiError.value = error instanceof DOMException && error.name === 'NotAllowedError'
       ? 'Mikrofonzugriff wurde abgelehnt. Du kannst die Prozessbeschreibung weiterhin eintippen.'
       : 'Die Sprachaufnahme konnte nicht gestartet werden.'
+  } finally {
+    if (session === microphoneSession) micPending.value = false
   }
 }
 
@@ -552,39 +693,42 @@ function cancelRecording() {
 }
 
 function closeAiGenerator() {
+  microphoneSession++
+  micPending.value = false
+  aiRequest?.abort()
+  aiRequest = undefined
+  aiGenerating.value = false
+  aiTranscribing.value = false
   if (aiRecording.value) cancelRecording()
   aiOpen.value = false
 }
 
 async function generateAiProcess() {
-  if (aiDescription.value.trim().length < 20) return
+  if (aiDescription.value.trim().length < 20 || aiGenerating.value || micPending.value || aiTranscribing.value || aiRecording.value) return
+  const request = aiRequest = new AbortController()
   aiGenerating.value = true
   aiError.value = ''
   aiDraft.value = undefined
   aiMaterialized.value = undefined
   try {
-    const response = await fetch(`${config.public.apiBase}/api/orchestrator/v1/processes/generate`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ description: aiDescription.value.trim(), company_context: aiCompanyContext.value.trim() || null })
+    const draft = await gateway<AiProcessDraft>('/api/orchestrator/v1/processes/generate', {
+      method: 'POST', signal: request.signal, timeout: 180_000,
+      body: { description: aiDescription.value.trim(), company_context: aiCompanyContext.value.trim() || null }
     })
-    const payload = await response.json()
-    if (!response.ok) throw new Error(apiErrorMessage(payload, 'Der KI-Entwurf konnte nicht erzeugt werden.'))
-    aiDraft.value = payload as AiProcessDraft
-    aiMaterialized.value = materializeAiDraft(aiDraft.value)
+    if (request.signal.aborted) return
+    aiMaterialized.value = materializeAiDraft(draft)
+    aiDraft.value = draft
   } catch (error) {
-    aiError.value = error instanceof Error ? error.message : 'Der KI-Entwurf konnte nicht erzeugt werden.'
+    if (!request.signal.aborted) aiError.value = serviceError(error, 'Der KI-Entwurf konnte nicht erzeugt werden.')
   } finally {
-    aiGenerating.value = false
+    if (aiRequest === request) aiGenerating.value = false
   }
 }
 
 function acceptAiDraft() {
   if (!aiMaterialized.value) return
   const ids = addImportedProcesses([aiMaterialized.value.process], aiMaterialized.value.document)
-  selectedProcessId.value = ids[0] ?? selectedProcessId.value
-  viewMode.value = 'workflow'
+  if (ids[0]) selectProcess(ids[0])
   closeAiGenerator()
   showNotice('success', 'KI-Entwurf übernommen', 'Der Prozess wurde als natives BPMN-Dokument angelegt und kann jetzt fachlich geprüft und bearbeitet werden.')
 }
@@ -593,11 +737,11 @@ function recordingTime(seconds: number) {
   return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
 }
 
-function openRelationModal() {
+function openRelationModal(type: ProcessRelationType = 'handoff') {
   const source = selectedProcess.value ?? processes.value[0]
   newRelationSource.value = source?.id ?? ''
   newRelationTarget.value = processes.value.find((process) => process.id !== source?.id)?.id ?? ''
-  newRelationType.value = 'handoff'
+  newRelationType.value = newRelationTarget.value ? type : 'data'
   newRelationLabel.value = ''
   newFlowExternal.value = false
   newFlowSourceSystem.value = source?.name ?? ''
@@ -613,15 +757,14 @@ function openRelationModal() {
 }
 
 function createProcessRelation() {
-  if (!newRelationSource.value) return
+  if (relationIncomplete.value) return
   if (newRelationType.value === 'data') {
-    if (!newFlowExternal.value && (!newRelationTarget.value || newRelationSource.value === newRelationTarget.value)) return
     const flow = addDataFlow({
       label: newRelationLabel.value.trim() || 'Neuer Datenfluss',
       sourceProcessId: newRelationSource.value,
-      targetProcessId: newFlowExternal.value ? undefined : newRelationTarget.value,
+      targetProcessId: newFlowExternal.value ? undefined : newRelationTarget.value || undefined,
       sourceSystem: newFlowSourceSystem.value.trim() || dataFlowProcessLabel(newRelationSource.value),
-      targetSystem: newFlowTargetSystem.value.trim() || (newFlowExternal.value ? 'Externes System' : dataFlowProcessLabel(newRelationTarget.value)),
+      targetSystem: newFlowTargetSystem.value.trim() || dataFlowProcessLabel(newRelationTarget.value),
       aiToolId: newFlowToolId.value || undefined,
       dataCategories: newFlowCategories.value.split(',').map((item) => item.trim()).filter(Boolean),
       sensitivity: newFlowSensitivity.value,
@@ -637,7 +780,10 @@ function createProcessRelation() {
     })
     if (!flow) return
     relationOpen.value = false
-    selectedProcessFlowId.value = flow.id
+    if (viewMode.value === 'workflow') {
+      if (selectedProcessFlows.value.some(item => item.id === flow.id)) void focusFlow(flow.id)
+      else void router.replace({ path: route.path, query: { process: flow.sourceProcessId, flow: flow.id } })
+    }
     showNotice('success', 'Datenfluss gespeichert', 'Der Datenfluss ist in Karte, Prozessansicht und Gap-Analyse verfügbar.')
     return
   }
@@ -656,6 +802,7 @@ function createProcessRelation() {
 function deleteDataFlow(id: string) {
   if (!confirm('Diesen Datenfluss entfernen?')) return
   removeDataFlow(id)
+  if (route.query.flow === id) void router.replace({ path: route.path, query: { process: selectedProcessId.value } })
   if (selectedProcessFlowId.value === id) selectedProcessFlowId.value = selectedProcessFlows.value[0]?.id ?? ''
 }
 
@@ -674,49 +821,21 @@ function selectEdge(id: string) {
   selectedStepId.value = ''
 }
 
-function addNode(type: WorkflowNodeType) {
-  if (!selectedProcess.value) return
-  const step = addWorkflowStep(selectedProcess.value, type)
-  selectedStepId.value = step.id
-  selectedEdgeId.value = ''
-}
-
-function connectNodes(connection: { source: string; target: string; sourceHandle?: string | null }) {
-  if (!selectedProcess.value) return
-  const edge = addConnection(selectedProcess.value, connection)
-  if (edge) selectEdge(edge.id)
-}
-
-function moveNode(id: string, position: WorkflowPosition) {
-  if (selectedProcess.value) updateStepPosition(selectedProcess.value, id, position)
-}
-
-function deleteEdge(id = selectedEdgeId.value) {
-  if (!selectedProcess.value || !id) return
-  removeConnection(selectedProcess.value, id)
-  if (selectedEdgeId.value === id) {
-    selectedEdgeId.value = ''
-    selectedStepId.value = selectedProcess.value.steps[0]?.id ?? ''
-  }
+function deleteEdge() {
+  if (!selectedEdge.value || !confirm('Diese Verbindung löschen?')) return
+  if (bpmnDesigner.value?.removeElement(selectedEdge.value.id)) selectedEdgeId.value = ''
+  else showNotice('error', 'Verbindung konnte nicht gelöscht werden', 'Bitte warte, bis der Designer geladen ist.')
 }
 
 function deleteStep() {
-  if (!selectedProcess.value || !selectedStep.value) return
-  if (!confirm(`Prozessschritt "${selectedStep.value.title}" und seine Verbindungen löschen?`)) return
-  const deletedId = selectedStep.value.id
-  const fallback = selectedProcess.value.steps.find((step) => step.id !== deletedId)?.id ?? ''
-  if (removeStep(selectedProcess.value, deletedId)) selectedStepId.value = fallback
+  if (!selectedStep.value) return
+  if (!confirm(`Prozessschritt „${selectedStep.value.title}“ löschen? Bei einem direkten Ablauf werden Vorgänger und Nachfolger verbunden. Datenflüsse bleiben am Prozess erhalten.`)) return
+  if (bpmnDesigner.value?.removeElement(selectedStep.value.id)) selectedStepId.value = ''
+  else showNotice('error', 'Schritt konnte nicht gelöscht werden', 'Bitte warte, bis der Designer geladen ist.')
 }
 
 function stepTitle(id?: string) {
   return selectedProcess.value?.steps.find((step) => step.id === id)?.title ?? 'Unbekannter Schritt'
-}
-
-function restoreDemo() {
-  if (!confirm('Eigene Änderungen verwerfen und die Demo-Prozesslandschaft wiederherstellen?')) return
-  resetProcesses()
-  selectedProcessId.value = processes.value[0]?.id ?? ''
-  viewMode.value = 'landscape'
 }
 
 async function prepareProcessTourStep(index: number) {
@@ -747,7 +866,7 @@ async function prepareProcessTourStep(index: number) {
     selectedStepId.value = flowProcess?.steps.find(isAiDataFlowStep)?.id ?? ''
     selectedEdgeId.value = ''
   } else if (target.includes('step-detail') || target.includes('responsibility')) {
-    if (target.includes('responsibility')) governanceView.value = 'dataflows'
+    if (target.includes('responsibility')) governanceView.value = 'responsibility'
     selectedStepId.value = selectedProcess.value?.steps[0]?.id ?? ''
     selectedEdgeId.value = ''
   } else {
@@ -759,22 +878,12 @@ async function prepareProcessTourStep(index: number) {
 const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : status === 'pilot' ? 'Pilot' : 'Geplant'
 onMounted(() => {
   document.addEventListener('fullscreenchange', syncFullscreenState)
-  processTourTimer = window.setTimeout(() => {
-    try {
-      const generalState = JSON.parse(localStorage.getItem('safair:onboarding-tour') || 'null') as { version?: number; status?: string } | null
-      const generalTourSeen = generalState?.version === 2 && (generalState.status === 'completed' || generalState.status === 'skipped')
-      const processState = JSON.parse(localStorage.getItem(PROCESS_TOUR_STORAGE_KEY) || 'null') as { version?: number; status?: string } | null
-      const processTourSeen = processState?.version === 5 && (processState.status === 'completed' || processState.status === 'skipped')
-      if (generalTourSeen && !processTourSeen && !document.querySelector('.tour')) processTour.value?.start()
-    } catch {
-      // The contextual tour remains available through its button when storage is blocked.
-    }
-  }, 950)
 })
 onBeforeUnmount(() => {
   if (noticeTimer) clearTimeout(noticeTimer)
-  if (processTourTimer) clearTimeout(processTourTimer)
-  if (governanceTimer) clearTimeout(governanceTimer)
+  layoutRequest?.abort()
+  aiRequest?.abort()
+  microphoneSession++
   document.removeEventListener('fullscreenchange', syncFullscreenState)
   if (aiRecording.value) cancelRecording()
   else releaseRecording()
@@ -787,10 +896,11 @@ onBeforeUnmount(() => {
       <div>
         <p class="page-kicker">Business Process Intelligence</p>
         <h1>Prozesslandkarte</h1>
-        <p class="page-description">Prozesse, KI-Einsatz und die zugehörigen Datenströme in einer gemeinsamen Governance-Sicht steuern.</p>
+        <p class="page-description">Erfasse Abläufe, verknüpfe Datenflüsse und prüfe den KI-Einsatz.</p>
+        <a v-if="viewMode === 'landscape' && processes.length" class="process-jump tool-link" href="#prozesse">Direkt zu den Prozessen ↓</a>
       </div>
       <div class="page-actions" data-process-tour="process-actions">
-        <button class="button-secondary process-tour-button" @click="processTour?.start()">
+        <button class="button-secondary process-tour-button" :disabled="!processes.length" @click="processTour?.start()">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M9.7 9a2.5 2.5 0 0 1 4.8 1c0 2-2.5 2.1-2.5 4M12 18h.01"/></svg>
           Prozess-Tour
         </button>
@@ -798,7 +908,7 @@ onBeforeUnmount(() => {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/></svg>
           BPMN importieren
         </button>
-        <button class="button-secondary" @click="exportBpmnFile">
+        <button class="button-secondary" :disabled="!storageLoaded || !processes.length" @click="exportBpmnFile">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 15V3M7 8l5-5 5 5"/><path d="M5 21h14"/></svg>
           BPMN exportieren
         </button>
@@ -814,39 +924,45 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <ProcessStorage :flush-changes="flushDesigner" @reset="resetView" />
     <section class="process-viewbar card">
       <div class="view-tabs" data-process-tour="view-modes">
-        <button :class="{ active: viewMode === 'landscape' }" @click="viewMode = 'landscape'">
+        <button :aria-pressed="viewMode === 'landscape'" :class="{ active: viewMode === 'landscape' }" @click="resetView">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
           Prozesslandschaft
         </button>
-        <button :class="{ active: viewMode === 'workflow' }" :disabled="!selectedProcess" @click="viewMode = 'workflow'">
+        <button :aria-pressed="viewMode === 'workflow'" :class="{ active: viewMode === 'workflow' }" :disabled="!selectedProcess" @click="selectProcess(selectedProcessId)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 12h4a4 4 0 0 0 4-4V6M11 12a4 4 0 0 1 4 4v2"/></svg>
           Workflow-Designer
         </button>
       </div>
       <span class="view-context">
         <strong>{{ viewMode === 'landscape' ? 'Portfolio-Sicht' : selectedProcess?.name }}</strong>
-        {{ viewMode === 'landscape' ? 'BPMN-Export umfasst alle Prozesse' : 'BPMN-Export umfasst diesen Prozess' }}
+        {{ viewMode === 'landscape' ? 'BPMN-Export umfasst alle Prozesse' : sharedDocument ? 'Export des gemeinsamen BPMN-Dokuments' : 'BPMN-Export umfasst diesen Prozess' }}
       </span>
       <div class="demo-controls">
         <label class="demo-picker" data-process-tour="demo-presets">
           <span>Demo · {{ demoPreset === 'complex' ? 'Komplex' : demoPreset === 'compact' ? 'Kompakt' : 'angepasst' }}</span>
-          <select :value="demoPreset === 'custom' ? '' : demoPreset" @change="changeDemoPreset">
-            <option disabled value="">Demo wählen …</option>
+          <select :value="''" :disabled="!!storageProblem || !storageLoaded" @change="changeDemoPreset">
+            <option disabled selected value="">Demo laden …</option>
             <option value="compact">Kompakte Demo laden</option>
             <option value="complex">Komplexe Demo laden</option>
           </select>
         </label>
-        <button class="reset-link" @click="restoreDemo">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
-          Kompakte Demo
-        </button>
       </div>
     </section>
 
+    <p v-if="!storageLoaded" class="tool-message" role="status">Lokale Prozesskarte wird geladen …</p>
+    <section v-else-if="!processes.length" class="tool-empty card">
+      <h2>Deine Karte ist leer</h2>
+      <p class="tool-note">Beginne mit einem Geschäftsprozess oder übernimm ein bestehendes BPMN-Dokument.</p>
+      <div class="tool-actions">
+        <button @click="openNewProcess">Prozess hinzufügen</button>
+        <button class="button-secondary" @click="triggerBpmnImport">BPMN importieren</button>
+      </div>
+    </section>
     <ProcessLandscape
-      v-if="viewMode === 'landscape'"
+      v-else-if="viewMode === 'landscape'"
       :processes="processes"
       :data-flows="dataFlows"
       :tools="tools"
@@ -867,6 +983,7 @@ onBeforeUnmount(() => {
           v-for="process in processes"
           :key="process.id"
           class="process-tab"
+          :aria-pressed="process.id === selectedProcessId"
           :class="{ 'process-tab--active': process.id === selectedProcessId }"
           @click="selectProcess(process.id)"
         >
@@ -881,13 +998,13 @@ onBeforeUnmount(() => {
           <option v-for="process in processes" :key="process.id" :value="process.name">{{ process.domain }}</option>
         </datalist>
       </label>
-      <select v-model="selectedProcessId" class="process-select" aria-label="Prozess auswählen">
+      <select :value="selectedProcessId" @change="selectProcess(($event.target as HTMLSelectElement).value)" class="process-select" aria-label="Prozess auswählen">
         <option v-for="process in processes" :key="process.id" :value="process.id">{{ process.name }}</option>
       </select>
     </section>
 
     <template v-if="viewMode === 'workflow' && selectedProcess">
-      <section class="process-hero" data-process-tour="process-hero">
+      <section ref="processHero" tabindex="-1" class="process-hero" data-process-tour="process-hero">
         <div class="process-heading">
           <div class="process-symbol">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h10M4 18h16"/><circle cx="17" cy="12" r="3"/></svg>
@@ -895,15 +1012,21 @@ onBeforeUnmount(() => {
           <div>
             <div class="process-name-line">
               <h2>{{ selectedProcess.name }}</h2>
-              <select v-model="selectedProcess.status" class="status-select" :class="`status-select--${selectedProcess.status}`" @change="markCustom">
+              <select v-model="selectedProcess.status" aria-label="Prozessstatus" class="status-select" :class="`status-select--${selectedProcess.status}`" @change="markCustom">
                 <option value="active">Produktiv</option>
                 <option value="pilot">Pilot</option>
                 <option value="planned">Geplant</option>
               </select>
             </div>
-            <p>{{ selectedProcess.description }}</p>
-            <span>Process Owner: <strong>{{ selectedProcess.owner }}</strong> · {{ selectedProcess.volume }}</span>
-            <div class="process-classification">
+            <p v-if="selectedProcess.description">{{ selectedProcess.description }}</p>
+            <span>Verantwortlich · <strong>{{ selectedProcess.owner || 'Noch nicht zugewiesen' }}</strong> {{ selectedProcess.volume ? ' · ' + selectedProcess.volume : '' }}</span>
+            <details class="process-metadata">
+              <summary>Prozessdetails bearbeiten</summary>
+              <div class="process-classification">
+                <label><span>Prozessname</span><input v-model="selectedProcess.name" @input="markCustom" @change="selectedProcess.name = selectedProcess.name.trim() || 'Unbenannter Prozess'" /></label>
+                <label><span>Prozessverantwortung</span><input v-model="selectedProcess.owner" @input="markCustom" /></label>
+                <label><span>Beschreibung</span><textarea v-model="selectedProcess.description" rows="2" @input="markCustom" /></label>
+                <label><span>Volumen</span><input v-model="selectedProcess.volume" placeholder="z. B. 100 / Monat" @input="markCustom" /></label>
               <label>
                 <span>Federführende Abteilung</span>
                 <input v-model="selectedProcess.domain" placeholder="z. B. Customer Operations" @change="markCustom" />
@@ -916,7 +1039,9 @@ onBeforeUnmount(() => {
                   <option value="support">Unterstützungsprozess</option>
                 </select>
               </label>
-            </div>
+              </div>
+              <button class="button-danger" @click="deleteProcess">Prozess löschen</button>
+            </details>
           </div>
         </div>
 
@@ -946,9 +1071,20 @@ onBeforeUnmount(() => {
                   <span class="mode-legend mode-legend--ai-autonomous"><i /><span class="mode-long">KI-autonom</span><span class="mode-short">KI AUTO</span><b>{{ designerExecutionCounts.ai_autonomous }}</b></span>
                 </span>
                 <div class="designer-tool-buttons" aria-label="Designer-Werkzeuge">
-                  <button class="button-secondary designer-icon-button" aria-label="BPMN aufräumen" title="BPMN automatisch anordnen" @click="tidyProcess">
-                    <span class="broom-icon" aria-hidden="true">🧹</span>
+                  <button class="button-secondary designer-icon-button" aria-label="Diagramm vergrößern" title="Vergrößern" @click="bpmnDesigner?.zoom(1.3)">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 12h16M12 4v16"/></svg>
                   </button>
+                  <button class="button-secondary designer-icon-button" aria-label="Diagramm verkleinern" title="Verkleinern" @click="bpmnDesigner?.zoom(1 / 1.3)">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 12h16"/></svg>
+                  </button>
+                  <button class="button-secondary designer-icon-button" aria-label="Gesamtes Diagramm anzeigen" title="Gesamtes Diagramm anzeigen" @click="bpmnDesigner?.fitView()">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/><rect x="7" y="8" width="10" height="8" rx="1"/></svg>
+                  </button>
+                  <span v-if="layoutBusy" role="status">Diagramm wird angeordnet …</span>
+                  <button class="button-secondary designer-icon-button" aria-label="BPMN aufräumen" title="BPMN automatisch anordnen" :disabled="layoutBusy" @click="tidyProcess()">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="15" width="6" height="6" rx="1"/><path d="M6 9v9h9M9 6h9v9"/></svg>
+                  </button>
+                  <button v-if="lastLayoutXml" class="button-secondary" :disabled="layoutBusy" @click="tidyProcess(true)">Layout rückgängig</button>
                   <button class="button-secondary designer-icon-button" :aria-label="designerFullscreen ? 'Vollbild beenden' : 'Designer im Vollbild öffnen'" :title="designerFullscreen ? 'Vollbild beenden (Esc)' : 'Designer im Vollbild öffnen'" @click="toggleDesignerFullscreen">
                     <svg v-if="!designerFullscreen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/></svg>
                     <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 8h5V3M21 8h-5V3M3 16h5v5M21 16h-5v5"/></svg>
@@ -968,7 +1104,7 @@ onBeforeUnmount(() => {
                   :key="step.id"
                   :class="[`step-strip-item--${step.executionMode.replace('_', '-')}`, { active: selectedStepId === step.id, 'has-human': step.humanApproval }]"
                   :title="`${executionModeMeta[step.executionMode].label}: ${step.title}`"
-                  @click="openDesignerStep(step.id)"
+                  @click="focusStep(step.id)"
                 >
                   <i />
                   <span>
@@ -985,9 +1121,12 @@ onBeforeUnmount(() => {
 
             <ClientOnly>
               <BpmnDesigner
+                :key="selectedProcess.id"
                 ref="bpmnDesigner"
+                :process-id="selectedProcess.id"
+                :process-ref="selectedProcess.bpmnProcessRef || selectedProcess.id"
                 :xml="selectedBpmnXml"
-                :selected-element-id="selectedStepId"
+                :selected-element-id="selectedStepId || selectedEdgeId"
                 :governance-steps="selectedProcess.steps"
                 @selected="handleBpmnSelection"
                 @changed="handleBpmnChange"
@@ -1000,13 +1139,16 @@ onBeforeUnmount(() => {
               <span class="insight-icon">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
               </span>
-              <div><strong>Governance-Hinweis</strong><p>{{ selectedProcessFlows.length }} Datenflüsse sind für diesen Prozess dokumentiert, davon {{ selectedProcessExternalFlows }} extern und {{ selectedProcessOpenFlows }} mit offenem Prüfbedarf. <template v-if="selectedProcessGaps.length">Die Gap-Analyse priorisiert {{ selectedProcessGaps.length }} konkrete Maßnahme(n).</template><template v-else>Aktuell sind keine strukturellen Datenfluss-Lücken offen.</template></p></div>
+              <div>
+                <strong>{{ selectedProcessFlows.length }} {{ selectedProcessFlows.length === 1 ? 'Datenfluss' : 'Datenflüsse' }} dokumentiert</strong>
+                <p>{{ selectedProcessExternalFlows }} extern · {{ selectedProcessOpenFlows }} mit Prüfbedarf · {{ selectedProcessGaps.length }} {{ selectedProcessGaps.length === 1 ? 'offene Maßnahme' : 'offene Maßnahmen' }}</p>
+              </div>
             </div>
           </article>
 
         </div>
 
-        <aside v-if="selectedStep || selectedEdge" class="card detail-panel" data-process-tour="step-detail">
+        <aside v-if="selectedStep || selectedEdge" ref="stepPanel" tabindex="-1" aria-label="Details bearbeiten" class="card detail-panel" data-process-tour="step-detail">
           <template v-if="selectedStep">
           <div class="detail-head">
             <div>
@@ -1014,13 +1156,15 @@ onBeforeUnmount(() => {
               <h2>{{ selectedStep.title }}</h2>
             </div>
             <div class="detail-actions">
-              <span class="autosave"><i /> Gespeichert</span>
+              <span v-if="!storageProblem" class="autosave"><i /> Lokal gespeichert</span>
+              <button class="delete-icon" aria-label="Details schließen" @click="selectStep('')">×</button>
               <button class="delete-icon" title="Prozessschritt löschen" @click="deleteStep">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14M10 11v6M14 11v6"/></svg>
               </button>
             </div>
           </div>
 
+          <p v-if="isBpmnActivity(selectedStep) && governanceIssues(selectedStep).length" class="tool-message tool-message--warn">{{ governanceIssues(selectedStep).join(' · ') }}</p>
           <div class="form-grid">
             <label class="field"><span>BPMN-Element</span>
               <input :value="selectedStep.bpmnElementType.replace('bpmn:', '')" disabled />
@@ -1062,11 +1206,11 @@ onBeforeUnmount(() => {
                 <h3>Verknüpfte Datenflüsse</h3>
               </div>
               <span class="flow-status" :class="stepFlowIssues(selectedStep.id).length ? 'flow-status--gap' : 'flow-status--complete'">
-                {{ selectedStepFlows.length ? `${selectedStepFlows.length} Fluss/Flüsse` : 'Nicht dokumentiert' }}
+                {{ selectedStepFlows.length ? (selectedStepFlows.length === 1 ? '1 Datenfluss' : selectedStepFlows.length + ' Datenflüsse') : 'Nicht dokumentiert' }}
               </span>
             </div>
             <div v-if="selectedStepFlows.length" class="step-flow-list">
-              <button v-for="flow in selectedStepFlows" :key="flow.id" type="button" @click="selectedProcessFlowId = flow.id; governanceView = 'dataflows'">
+              <button v-for="flow in selectedStepFlows" :key="flow.id" type="button" @click="focusFlow(flow.id)">
                 <span><strong>{{ flow.label }}</strong><small>{{ flow.sourceSystem }} → {{ flow.targetSystem || dataFlowProcessLabel(flow.targetProcessId) }}</small></span>
                 <i :class="`is-${flow.controlStatus}`">{{ dataSensitivityLabel[flow.sensitivity] }} · {{ dataFlowControlLabel[flow.controlStatus] }}</i>
               </button>
@@ -1087,7 +1231,7 @@ onBeforeUnmount(() => {
             <div class="tool-list">
               <label v-for="tool in filteredTools" :key="tool.id" class="tool-option" :class="{ 'tool-option--selected': selectedStep.toolIds.includes(tool.id) }">
                 <input type="checkbox" :checked="selectedStep.toolIds.includes(tool.id)" @change="toggleTool(selectedStep, tool.id)" />
-                <span class="tool-logo" :style="{ background: tool.color }">{{ tool.initials }}</span>
+                <span class="tool-logo" :style="{ background: 'color-mix(in srgb, ' + tool.color + ' 76%, black)' }">{{ tool.initials }}</span>
                 <span class="tool-info"><strong>{{ tool.name }}</strong><small>{{ tool.vendor }} · {{ tool.category }}</small></span>
                 <span class="tool-status" :class="`tool-status--${tool.status}`">{{ statusLabel(tool.status) }}</span>
                 <span class="custom-check">✓</span>
@@ -1102,7 +1246,8 @@ onBeforeUnmount(() => {
                 <p class="section-kicker">Workflow-Logik</p>
                 <h2>Verbindung bearbeiten</h2>
               </div>
-              <span class="autosave"><i /> Gespeichert</span>
+              <span v-if="!storageProblem" class="autosave"><i /> Lokal gespeichert</span>
+              <button class="delete-icon" aria-label="Details schließen" @click="selectStep('')">×</button>
             </div>
             <div class="edge-editor">
               <div class="edge-route">
@@ -1121,7 +1266,7 @@ onBeforeUnmount(() => {
               <label class="field"><span>Beschriftung</span><input v-model="selectedEdge.label" placeholder="z. B. Freigegeben" /></label>
               <div class="logic-hint">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
-                <p>Entscheidungs-Nodes besitzen getrennte Ausgänge für „Ja“ und „Nein“. Ziehe vom jeweiligen Anschluss zum nächsten Schritt.</p>
+                <p>Die Bedingung dokumentiert die Verzweigung in safAIr. Sie ändert keine ausführbaren BPMN-Ausdrücke.</p>
               </div>
               <button class="button-danger edge-delete" @click="deleteEdge()">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14"/></svg>
@@ -1135,21 +1280,21 @@ onBeforeUnmount(() => {
       <article class="card responsibility-card" data-process-tour="responsibility">
         <div class="map-head governance-head">
           <div><p class="section-kicker">Governance-Nachweis</p><h2>{{ governanceView === 'dataflows' ? 'Daten & KI-Flüsse' : 'Verantwortungsmatrix' }}</h2></div>
-          <div class="governance-tabs" role="tablist" aria-label="Governance-Sicht wählen">
-            <button :class="{ active: governanceView === 'dataflows' }" @click="governanceView = 'dataflows'">Daten & KI-Flüsse <span>{{ selectedProcessFlows.length }}</span></button>
-            <button :class="{ active: governanceView === 'responsibility' }" @click="governanceView = 'responsibility'">Verantwortung</button>
+          <button v-if="governanceView === 'dataflows'" class="button-secondary" @click="openRelationModal('data')">Datenfluss anlegen</button>
+          <div class="governance-tabs" role="group" aria-label="Governance-Sicht wählen">
+            <button :aria-pressed="governanceView === 'dataflows'" :class="{ active: governanceView === 'dataflows' }" @click="governanceView = 'dataflows'">Daten & KI-Flüsse <span>{{ selectedProcessFlows.length }}</span></button>
+            <button :aria-pressed="governanceView === 'responsibility'" :class="{ active: governanceView === 'responsibility' }" @click="governanceView = 'responsibility'">Verantwortung</button>
           </div>
         </div>
         <div v-if="governanceView === 'dataflows'" class="data-flow-register">
           <div v-if="!selectedProcessFlows.length" class="data-flow-empty">
             <strong>Noch keine Daten- oder KI-Flüsse</strong>
             <span>Lege einen schlanken, zentralen Datenfluss an. Er erscheint anschließend automatisch in der Prozesskarte und Portfolioanalyse.</span>
-            <button class="button-secondary" @click="openRelationModal(); newRelationType = 'data'">Datenfluss anlegen</button>
           </div>
           <template v-else>
             <section v-for="group in selectedProcessFlowGroups" :key="group.id" class="flow-register-group">
               <div class="flow-register-group__head"><strong>{{ group.label }}</strong><span>{{ group.flows.length }}</span></div>
-              <button v-for="flow in group.flows" :key="flow.id" type="button" class="data-flow-row" :class="{ active: selectedProcessFlowId === flow.id }" @click="selectedProcessFlowId = flow.id">
+              <button v-for="flow in group.flows" :key="flow.id" type="button" class="data-flow-row" :aria-pressed="selectedProcessFlowId === flow.id" :class="{ active: selectedProcessFlowId === flow.id }" @click="focusFlow(flow.id)">
                 <span class="flow-activity"><strong>{{ flow.label }}</strong><small>{{ flow.owner || 'Owner fehlt' }}</small></span>
                 <span class="flow-path"><span>{{ flow.sourceSystem || dataFlowProcessLabel(flow.sourceProcessId) }}</span><i>→ {{ dataFlowToolLabel(flow) }} →</i><span>{{ flow.targetSystem || dataFlowProcessLabel(flow.targetProcessId) }}</span></span>
                 <span class="flow-metadata"><strong>{{ dataSensitivityLabel[flow.sensitivity] }}</strong><small>{{ flow.isExternal ? 'Extern' : 'Intern' }} · {{ dataFlowRoleLabel[flow.aiRole] }}</small></span>
@@ -1157,13 +1302,20 @@ onBeforeUnmount(() => {
                 <span><i class="flow-register-status" :class="dataFlowIssues(flow).length || flow.controlStatus !== 'covered' ? 'is-gap' : 'is-complete'">{{ dataFlowControlLabel[flow.controlStatus] }}</i></span>
               </button>
             </section>
-            <div v-if="selectedProcessFlow" class="flow-maintenance">
+            <div v-if="selectedProcessFlow" ref="flowPanel" tabindex="-1" aria-label="Datenfluss bearbeiten" class="flow-maintenance">
               <div class="flow-maintenance__head">
                 <div><p class="section-kicker">Zentraler Datensatz</p><h3>{{ selectedProcessFlow.label }}</h3></div>
-                <button class="delete-icon" title="Datenfluss löschen" @click="deleteDataFlow(selectedProcessFlow.id)">×</button>
+                <button class="delete-icon" aria-label="Datenfluss löschen" title="Datenfluss löschen" @click="deleteDataFlow(selectedProcessFlow.id)">×</button>
               </div>
               <div class="form-grid">
                 <label class="field field--full"><span>Bezeichnung</span><input :value="selectedProcessFlow.label" @change="updateDataFlow(selectedProcessFlow.id, { label: ($event.target as HTMLInputElement).value })" /></label>
+                <label class="field field--full">
+                  <span>Aktivität im Quellprozess · {{ dataFlowProcessLabel(selectedProcessFlow.sourceProcessId) }}</span>
+                  <select :value="selectedProcessFlow.sourceStepId || ''" @change="updateDataFlow(selectedProcessFlow.id, { sourceStepId: ($event.target as HTMLSelectElement).value || undefined })">
+                    <option value="">Gesamter Prozess</option>
+                    <option v-for="step in flowSourceActivities" :key="step.id" :value="step.id">{{ step.title || step.id }}</option>
+                  </select>
+                </label>
                 <label class="field"><span>Quellsystem</span><input :value="selectedProcessFlow.sourceSystem" @change="updateDataFlow(selectedProcessFlow.id, { sourceSystem: ($event.target as HTMLInputElement).value })" /></label>
                 <label class="field"><span>Zielprozess (optional)</span><select :value="selectedProcessFlow.targetProcessId || ''" @change="updateDataFlow(selectedProcessFlow.id, { targetProcessId: ($event.target as HTMLSelectElement).value || undefined })"><option value="">Kein Zielprozess</option><option v-for="process in targetProcesses(selectedProcessFlow.sourceProcessId)" :key="process.id" :value="process.id">{{ process.name }}</option></select></label>
                 <label class="field"><span>Zielsystem</span><input :value="selectedProcessFlow.targetSystem" @change="updateDataFlow(selectedProcessFlow.id, { targetSystem: ($event.target as HTMLInputElement).value })" /></label>
@@ -1175,8 +1327,7 @@ onBeforeUnmount(() => {
                 <label class="field"><span>Owner</span><input :value="selectedProcessFlow.owner" @change="updateDataFlow(selectedProcessFlow.id, { owner: ($event.target as HTMLInputElement).value })" /></label>
                 <label class="field"><span>Kontrollstatus</span><select :value="selectedProcessFlow.controlStatus" @change="updateDataFlow(selectedProcessFlow.id, { controlStatus: ($event.target as HTMLSelectElement).value as DataFlowControlStatus })"><option v-for="(label, value) in dataFlowControlLabel" :key="value" :value="value">{{ label }}</option></select></label>
                 <label class="toggle-field"><span><strong>Externer Datenfluss</strong><small>Über Organisationsgrenze</small></span><input type="checkbox" :checked="selectedProcessFlow.isExternal" @change="updateDataFlow(selectedProcessFlow.id, { isExternal: ($event.target as HTMLInputElement).checked })" /><i /></label>
-                <label class="field"><span>Policies</span><input :value="selectedProcessFlow.linkedPolicyIds.join(', ')" placeholder="IDs, kommagetrennt" @change="updateFlowStringList(selectedProcessFlow, 'linkedPolicyIds', ($event.target as HTMLInputElement).value)" /></label>
-                <label class="field"><span>Guardrails</span><input :value="selectedProcessFlow.linkedGuardrailIds.join(', ')" placeholder="z. B. presidio" @change="updateFlowStringList(selectedProcessFlow, 'linkedGuardrailIds', ($event.target as HTMLInputElement).value)" /></label>
+                <FlowControls :key="selectedProcessFlow.id" :flow="selectedProcessFlow" @update="updateDataFlow(selectedProcessFlow.id, $event)" />
                 <label class="field field--full"><span>Kontrollnotiz</span><textarea :value="selectedProcessFlow.controlNote" rows="2" @change="updateDataFlow(selectedProcessFlow.id, { controlNote: ($event.target as HTMLTextAreaElement).value })" /></label>
               </div>
               <div v-if="dataFlowIssues(selectedProcessFlow).length" class="data-flow-gaps"><strong>Offen</strong><span v-for="issue in dataFlowIssues(selectedProcessFlow)" :key="issue">{{ issue }}</span></div>
@@ -1185,17 +1336,17 @@ onBeforeUnmount(() => {
         </div>
         <div v-else class="responsibility-table">
           <div class="responsibility-row responsibility-row--head"><span>Prozessschritt</span><span>Verantwortlich</span><span>Kontrolle</span><span>Freigabe</span></div>
-          <div v-for="step in selectedProcess.steps" :key="step.id" class="responsibility-row" @click="selectStep(step.id)">
-            <strong>{{ step.title }}</strong>
-            <span>{{ step.owner }}</span>
-            <span class="control-text">{{ step.control }}</span>
+          <button v-for="step in selectedProcess.steps" :key="step.id" type="button" class="responsibility-row" @click="focusStep(step.id)">
+            <strong>{{ step.title || 'Unbenannt' }}</strong>
+            <span>{{ step.owner || 'Offen' }}</span>
+            <span class="control-text">{{ step.control || 'Keine Kontrolle dokumentiert' }}</span>
             <span><i :class="step.humanApproval ? 'check-yes' : 'check-no'">{{ step.humanApproval ? '✓' : '–' }}</i></span>
-          </div>
+          </button>
         </div>
       </article>
     </template>
 
-    <div v-if="createOpen" class="modal-backdrop" @click.self="createOpen = false">
+    <dialog v-if="createOpen" v-modal aria-label="Geschäftsprozess hinzufügen" @cancel.prevent="createOpen = false" class="modal-backdrop" @click.self="createOpen = false">
       <form class="create-modal" @submit.prevent="createProcess">
         <div class="modal-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 9h8M8 13h5"/></svg></div>
         <h2>Geschäftsprozess hinzufügen</h2>
@@ -1214,15 +1365,15 @@ onBeforeUnmount(() => {
         </div>
         <div class="modal-actions"><button type="button" class="button-secondary" @click="createOpen = false">Abbrechen</button><button :disabled="!newProcessName.trim()" type="submit">Prozess anlegen</button></div>
       </form>
-    </div>
+    </dialog>
 
-    <div v-if="aiOpen" class="modal-backdrop ai-modal-backdrop" @click.self="closeAiGenerator">
+    <dialog v-if="aiOpen" v-modal aria-label="KI-Prozessassistent" @cancel.prevent="closeAiGenerator" class="modal-backdrop ai-modal-backdrop" @click.self="closeAiGenerator">
       <section class="create-modal ai-process-modal" data-process-tour="ai-generator">
         <header class="ai-modal-head">
           <div>
             <p class="section-kicker">KI-Prozessassistent</p>
             <h2>Aus Beschreibung einen BPMN-Entwurf bauen</h2>
-            <span>Text und Audio werden erst mit deiner Aktion an den konfigurierten Provider übertragen. Audio wird nicht gespeichert.</span>
+            <span>Entwürfe und Transkriptionen nutzen OpenAI. Nach dem Stoppen wird die Aufnahme übertragen. Mit „Verwerfen“ bleibt sie lokal.</span>
           </div>
           <button class="delete-icon" aria-label="Dialog schließen" @click="closeAiGenerator">×</button>
         </header>
@@ -1233,7 +1384,7 @@ onBeforeUnmount(() => {
               <textarea v-model="aiDescription" rows="9" placeholder="Beschreibe Auslöser, Beteiligte, Arbeitsschritte, Entscheidungen, Systeme, Risiken und gewünschtes Ergebnis …" />
             </label>
             <div class="speech-controls">
-              <button v-if="!aiRecording" class="button-secondary" :disabled="aiTranscribing" @click="startRecording">🎙 Sprachnotiz aufnehmen</button>
+              <button v-if="!aiRecording" class="button-secondary" :disabled="aiTranscribing || micPending || aiGenerating" @click="startRecording">{{ micPending ? 'Mikrofon wird angefragt …' : 'Sprachnotiz aufnehmen' }}</button>
               <template v-else>
                 <span class="recording-state"><i /> Aufnahme {{ recordingTime(aiRecordingSeconds) }} / 05:00</span>
                 <button @click="stopRecording">Aufnahme verwenden</button>
@@ -1245,7 +1396,7 @@ onBeforeUnmount(() => {
               <textarea v-model="aiCompanyContext" rows="4" placeholder="Branche, Organisationsbereiche, Richtlinien oder eingesetzte Systeme" />
             </label>
             <p v-if="aiError" class="ai-error">{{ aiError }}</p>
-            <button class="ai-generate" :disabled="aiDescription.trim().length < 20 || aiGenerating || aiRecording || aiTranscribing" @click="generateAiProcess">
+            <button class="ai-generate" :disabled="aiDescription.trim().length < 20 || aiGenerating || aiRecording || aiTranscribing || micPending" @click="generateAiProcess">
               {{ aiGenerating ? 'Entwurf wird validiert …' : 'BPMN-Entwurf generieren' }}
             </button>
           </div>
@@ -1269,9 +1420,9 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </section>
-    </div>
+    </dialog>
 
-    <div v-if="relationOpen" class="modal-backdrop" @click.self="relationOpen = false">
+    <dialog v-if="relationOpen" v-modal aria-label="Verknüpfung anlegen" @cancel.prevent="relationOpen = false" class="modal-backdrop" @click.self="relationOpen = false">
       <form class="create-modal relation-modal" @submit.prevent="createProcessRelation">
         <div class="modal-icon modal-icon--relation">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 12h4a4 4 0 0 0 4-4V6M11 12a4 4 0 0 1 4 4v2"/></svg>
@@ -1287,12 +1438,13 @@ onBeforeUnmount(() => {
           <span>→</span>
           <label class="field"><span>{{ newRelationType === 'data' && newFlowExternal ? 'Zielprozess (nicht erforderlich)' : 'Zielprozess' }}</span>
             <select v-model="newRelationTarget" :disabled="newRelationType === 'data' && newFlowExternal">
+              <option v-if="newRelationType === 'data'" value="">Nur Zielsystem</option>
               <option v-for="process in processes.filter((item) => item.id !== newRelationSource)" :key="process.id" :value="process.id">{{ process.domain }} · {{ process.name }}</option>
             </select>
           </label>
         </div>
         <label class="field relation-type-field"><span>Art des Zusammenhangs</span>
-          <select v-model="newRelationType">
+          <select v-model="newRelationType" :disabled="processes.length < 2">
             <option value="handoff">Übergabe – Ergebnis geht in den nächsten Prozess</option>
             <option value="governance">Governance – Vorgaben, Kontrolle oder Freigabe</option>
             <option value="support">Unterstützung – Fähigkeit oder Ressource bereitstellen</option>
@@ -1304,7 +1456,7 @@ onBeforeUnmount(() => {
           <label class="toggle-field"><span><strong>Externer Datenfluss</strong><small>Ziel liegt außerhalb der Organisation</small></span><input v-model="newFlowExternal" type="checkbox" /><i /></label>
           <div class="modal-field-row">
             <label class="field"><span>Quellsystem</span><input v-model="newFlowSourceSystem" placeholder="z. B. CRM" /></label>
-            <label class="field"><span>Zielsystem</span><input v-model="newFlowTargetSystem" placeholder="z. B. OpenAI API" /></label>
+            <label class="field"><span>{{ newFlowExternal || !newRelationTarget ? 'Zielsystem (erforderlich)' : 'Zielsystem' }}</span><input v-model="newFlowTargetSystem" :required="newFlowExternal || !newRelationTarget" placeholder="z. B. OpenAI API" /></label>
           </div>
           <label class="field"><span>Datenkategorien</span><input v-model="newFlowCategories" placeholder="z. B. Anfrage, Kundendaten" /></label>
           <div class="modal-field-row">
@@ -1320,18 +1472,17 @@ onBeforeUnmount(() => {
             <label class="field"><span>Kontrollstatus</span><select v-model="newFlowControlStatus"><option v-for="(label, value) in dataFlowControlLabel" :key="value" :value="value">{{ label }}</option></select></label>
           </div>
         </div>
-        <div class="modal-actions"><button type="button" class="button-secondary" @click="relationOpen = false">Abbrechen</button><button :disabled="!newRelationSource || ((newRelationType !== 'data' || !newFlowExternal) && (!newRelationTarget || newRelationSource === newRelationTarget))" type="submit">{{ newRelationType === 'data' ? 'Datenfluss speichern' : 'Zusammenhang speichern' }}</button></div>
+        <div class="modal-actions"><button type="button" class="button-secondary" @click="relationOpen = false">Abbrechen</button><button :disabled="relationIncomplete" type="submit">{{ newRelationType === 'data' ? 'Datenfluss speichern' : 'Zusammenhang speichern' }}</button></div>
       </form>
-    </div>
+    </dialog>
 
     <Transition name="notice">
-      <div v-if="transferNotice" class="transfer-notice" :class="`transfer-notice--${transferNotice.type}`">
+      <div v-if="transferNotice" class="transfer-notice" :role="transferNotice.type === 'error' ? 'alert' : 'status'" :class="`transfer-notice--${transferNotice.type}`">
         <span class="notice-icon">
           <svg v-if="transferNotice.type === 'success'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 12 4 4 8-9"/><circle cx="12" cy="12" r="9"/></svg>
           <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 8v5M12 17h.01"/><circle cx="12" cy="12" r="9"/></svg>
         </span>
         <span><strong>{{ transferNotice.title }}</strong><small>{{ transferNotice.detail }}</small></span>
-        <button v-if="lastLayoutXml" class="notice-undo" @click="undoTidyProcess">Rückgängig</button>
         <button aria-label="Hinweis schließen" @click="transferNotice = null">×</button>
       </div>
     </Transition>
@@ -1349,7 +1500,22 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+dialog.modal-backdrop { margin: 0; border: 0; width: 100%; max-width: none; height: 100dvh; max-height: none; overflow-y: auto; color: var(--ink); }
+dialog.modal-backdrop::backdrop { background: transparent; }
+dialog.modal-backdrop .create-modal { min-width: 0; }
+
+.process-metadata { margin-top: 12px; }
+.process-metadata summary { cursor: pointer; color: var(--blue); font-size: 13px; font-weight: 700; }
+.process-metadata .button-danger { margin-top: 14px; }
+.process-metadata .process-classification { flex-wrap: wrap; }
+.process-metadata .process-classification label { flex: 1 1 175px; min-width: 0; }
+.process-metadata .process-classification textarea { min-height: 65px; width: 100%; font-size: 13px; }
+.detail-panel:focus, .flow-maintenance:focus { outline: 2px solid var(--blue); outline-offset: -2px; }
+.detail-panel .tool-message { margin: 12px 0; }
+.process-hero h2, .process-hero p, .detail-panel h2 { overflow-wrap: anywhere; }
+
 .process-page { min-width: 0; container-type: inline-size; }
+.process-jump { display: none; }
 .page-head > div:first-child { flex: 1 1 430px; }
 .page-actions { min-width: 0; flex: 0 1 790px; display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; }
 .page-actions button { flex: 0 0 auto; white-space: nowrap; }
@@ -1396,7 +1562,7 @@ onBeforeUnmount(() => {
 .map-layout--detail { grid-template-columns: minmax(0, 1fr) 350px; }
 .designer-workspace:fullscreen { padding: 16px; grid-template-columns: minmax(0, 1fr); background: var(--paper); overflow: hidden; }.designer-workspace:fullscreen.map-layout--detail { grid-template-columns: minmax(0, 1fr) minmax(340px, 390px); }.designer-workspace:fullscreen .map-column { height: calc(100vh - 32px); grid-template-rows: minmax(0, 1fr); overflow: hidden; }.designer-workspace:fullscreen .map-card { min-height: 0; height: calc(100vh - 32px); display: flex; flex-direction: column; }.designer-workspace:fullscreen :deep(.bpmn-designer) { min-height: 0; flex: 1; }.designer-workspace:fullscreen .detail-panel { top: 0; max-height: calc(100vh - 32px); overflow-y: auto; }.designer-workspace:fullscreen .map-insight { display: none; }.designer-workspace:fullscreen .map-head { min-height: 58px; padding: 9px 12px; }.designer-workspace:fullscreen .map-head > div:first-child { display: none; }.designer-workspace:fullscreen .designer-actions { width: 100%; justify-content: space-between; flex-wrap: nowrap; }.designer-workspace:fullscreen .mode-long { display: none; }.designer-workspace:fullscreen .mode-short { display: inline; }.designer-workspace:fullscreen .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }.designer-workspace:fullscreen .field--full { grid-column: 1 / -1; }.designer-workspace:fullscreen .tool-list { grid-template-columns: 1fr; }
 .map-column { min-width: 0; display: grid; gap: 20px; }
-.map-card { min-width: 0; padding: 0; overflow: hidden; }
+.map-card { min-width: 0; padding: 0; overflow: hidden; container: designer / inline-size; }
 .map-head { min-height: 67px; padding: 17px 20px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); }
 .section-kicker { margin: 0; color: var(--muted-light); font-size: 8.5px; font-weight: 700; letter-spacing: .9px; text-transform: uppercase; }
 .map-head h2 { margin: 3px 0 0; font-size: 15px; }
@@ -1413,7 +1579,8 @@ onBeforeUnmount(() => {
 .map-insight strong { font-size: 9.5px; }.map-insight p { margin: 3px 0 0; color: var(--muted); font-size: 8.5px; line-height: 1.45; }
 
 .responsibility-card { margin-top: 20px; padding: 0; overflow: hidden; }
-.governance-head { gap: 18px; }
+.governance-head { gap: 12px; flex-wrap: wrap; }
+.governance-head > :first-child { margin-right: auto; }
 .governance-tabs { padding: 3px; display: flex; border: 1px solid var(--border-strong); background: var(--surface); }.governance-tabs button { min-height: 32px; padding: 0 10px; border: 0; background: transparent; color: var(--muted); font-size: 9px; }.governance-tabs button:hover { background: var(--surface-soft); color: var(--text); transform: none; }.governance-tabs button.active { background: var(--ink); color: var(--paper); }.governance-tabs span { margin-left: 4px; color: inherit; font-weight: 800; }
 .data-flow-register { overflow-x: auto; }
 .flow-register-group { min-width: 900px; }.flow-register-group__head { min-height: 36px; padding: 8px 20px; display: flex; align-items: center; gap: 7px; border-top: 1px solid var(--border-strong); background: #dcd9d0; }.flow-register-group__head strong { font-size: 9px; letter-spacing: .5px; text-transform: uppercase; }.flow-register-group__head span { min-width: 21px; padding: 2px 5px; background: var(--ink); color: var(--paper); font-size: 8px; text-align: center; }
@@ -1493,8 +1660,8 @@ onBeforeUnmount(() => {
 .process-tab--active, .process-tab--active:hover { border-color: var(--ink); background: var(--ink); color: var(--paper); }
 .process-hero { border: 1px solid var(--ink); border-top: 3px solid var(--acid); border-radius: 0; background: var(--ink); box-shadow: none; }
 .process-symbol { border: 1px solid rgba(241,239,232,.35); border-radius: 0; background: transparent; color: var(--acid); }
-.process-metrics strong { font-family: 'Space Grotesk', sans-serif; }
-.map-insight { border-color: var(--ink); border-radius: 0; background: var(--acid); }
+.process-metrics strong { font-family: 'Space Grotesk Variable', sans-serif; }
+.map-insight { border-color: var(--ink); border-radius: 0; background: var(--acid); margin: 0; border-width: 1px 0 0; }
 .insight-icon { border: 1px solid var(--ink); border-radius: 0; background: transparent; color: var(--ink); }
 .responsibility-row--head { background: var(--surface-soft); }
 .tool-option, .edge-route, .logic-hint { border-radius: 0; }
@@ -1566,10 +1733,88 @@ onBeforeUnmount(() => {
 }
 
 @container (max-width: 620px) {
-  .page-actions { grid-template-columns: 1fr; }
+  .page-head { padding-block: 12px; gap: 14px; margin-bottom: 24px; }
+  .page-head .page-kicker, .page-head .page-description { display: none; }
+  .process-jump { display: inline-block; margin-top: 8px; font-size: 14px; }
+  .page-actions { gap: 7px; }
+  .page-actions button { padding-inline: 6px; white-space: normal; font-size: 10px; }
+  .page-actions button:last-of-type { grid-column: 1 / -1; }
+  .view-context { display: none; }
   .demo-controls { width: 100%; margin-left: 0; align-items: stretch; flex-wrap: wrap; }
   .demo-picker { width: 100%; }
   .demo-picker select { min-width: 0; flex: 1; }
   .reset-link { flex: 1; }
+}
+
+.process-metadata summary { color: var(--acid); }
+.process-heading > div { min-width: 0; overflow-wrap: anywhere; }
+.process-classification input, .process-classification select, .process-classification textarea { min-width: 0; width: 100%; border-color: #9a998d; color: var(--ink); background: var(--surface); padding: 7px; }
+.process-metadata .process-classification label { flex-basis: 160px; }
+.process-tabs { flex-wrap: wrap; }
+.process-tab { max-width: 100%; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.process-page .section-kicker { font-size: 10px; }
+.process-page .flow-path i { color: #5235af; }
+.process-page .flow-maintenance, .process-page .detail-panel { scroll-margin-block-start: 88px; }
+.process-page .flow-maintenance { min-width: 0; }
+.process-page .flow-maintenance__head { gap: 12px; overflow-wrap: anywhere; }
+.process-page .flow-guardrail { overflow-wrap: anywhere; }
+.process-page .flow-maintenance .form-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); }
+.process-page .flow-maintenance .field, .process-page .form-grid .field { min-width: 0; }
+.process-page button.responsibility-row { width: 100%; text-align: left; text-transform: none; letter-spacing: normal; border: 0; border-top: 1px solid var(--border); background: var(--surface); border-radius: 0; overflow-wrap: anywhere; }
+.process-page button.responsibility-row:hover { background: var(--surface-soft); transform: none; }
+@container (max-width: 965px) {
+  .process-hero { align-items: flex-start; flex-direction: column; }
+  .process-metrics { width: 100%; flex-wrap: wrap; }
+  .process-metrics > div { flex: 1 1 100px; padding: 7px; }
+  .process-page .flow-register-group, .process-page .data-flow-row { min-width: 0; }
+  .process-page .data-flow-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; padding: 14px; }
+  .flow-path { grid-column: 1 / -1; grid-row: 2; }
+  .flow-activity, .flow-metadata { text-align: left; }
+  .data-flow-row > span:last-child { justify-self: end; }
+  .flow-maintenance { padding: 14px; }
+  .process-page .flow-maintenance .field input, .process-page .flow-maintenance .field select, .process-page .flow-maintenance .field textarea { max-width: 100%; }
+}
+@container (max-width: 620px) {
+  .process-page .process-metadata .process-classification label { flex-basis: auto; }
+  .view-tabs button { white-space: normal; padding-inline: 5px; font-size: 10px; }
+  .view-tabs svg { display: none; }
+  .process-page .governance-tabs { flex-wrap: wrap; }
+  .process-page .governance-tabs button { padding: 5px; white-space: normal; }
+  .process-page .field input, .process-page .field select, .process-page .field textarea { font-size: 16px; }
+  .process-page .responsibility-row { min-width: 0; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+  .process-page .responsibility-row--head { display: none; }
+  .process-page .responsibility-row strong { grid-column: 1 / -1; }
+  .process-page .responsibility-row .control-text { grid-column: 1 / -1; grid-row: 3; white-space: normal; }
+}
+.process-hero { scroll-margin-block-start: 88px; }
+@container (max-width: 360px) {
+  .page-actions svg { display: none; }
+}
+.process-hero:focus { outline: none; }
+.category-filter button { font-size: 10.5px; min-height: 34px; }
+.category-filter button.active { color: #273fbb; }
+.designer-workspace .designer-tool-buttons { flex-wrap: wrap; padding: 0; border: 0; }
+.designer-workspace .map-head { gap: 12px; }
+.designer-workspace .designer-actions { gap: 9px 16px; }
+.designer-workspace .map-head > div:first-child { flex-shrink: 0; }
+.designer-workspace .step-flow-list { grid-template-columns: minmax(0, 1fr); }
+.designer-workspace .step-flow-list button {
+  min-width: 0; flex-direction: column; align-items: flex-start; border-radius: 0; padding: 12px;
+  white-space: normal; text-transform: none; letter-spacing: normal;
+}
+.step-flow-list button > span { width: 100%; }
+.step-flow-list button strong, .step-flow-list button small, .step-flow-list button i { white-space: normal; overflow-wrap: anywhere; }
+.step-flow-list button strong { font-size: 12px; }
+.step-flow-list button small, .step-flow-list button i, .step-flow-empty { font-size: 11px; }
+@container designer (max-width: 970px) {
+  .designer-workspace:not(:fullscreen) .map-head { flex-wrap: wrap; }
+  .designer-workspace:not(:fullscreen) .designer-actions { display: contents; }
+  .designer-workspace:not(:fullscreen) .map-legend { order: 3; }
+}
+@container designer (max-width: 570px) {
+  .designer-workspace .map-head { padding: 14px; }
+  .designer-workspace .map-legend { display: none; }
+  .designer-workspace .designer-step-strip { flex-direction: column; }
+  .designer-workspace .step-strip-intro { width: auto; }
 }
 </style>

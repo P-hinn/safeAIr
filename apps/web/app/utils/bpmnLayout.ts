@@ -1,156 +1,199 @@
+import ELK, { type ElkNode } from 'elkjs/lib/elk-api.js'
+import workerUrl from 'elkjs/lib/elk-worker.min.js?url'
+import {
+  arrangeLane, directChildren as children, elementsByLocalName as all,
+  nodeNames, parseNumber, processPlanes, sequencePath, type Bounds
+} from './bpmn'
+
 const DI_NS = 'http://www.omg.org/spec/DD/20100524/DI'
-const FLOW_NODE_NAMES = new Set([
-  'startEvent', 'endEvent', 'intermediateCatchEvent', 'intermediateThrowEvent', 'boundaryEvent',
-  'task', 'userTask', 'manualTask', 'serviceTask', 'scriptTask', 'businessRuleTask', 'sendTask',
-  'receiveTask', 'exclusiveGateway', 'inclusiveGateway', 'parallelGateway', 'complexGateway',
-  'eventBasedGateway', 'subProcess', 'callActivity'
-])
 
-function all(root: ParentNode, localName: string) {
-  return Array.from(root.querySelectorAll('*')).filter((element) => element.localName === localName)
+// Nur den Graphen mit IDs und Maßen an den lokalen Worker geben. Bei einem
+// Prozesswechsel oder Fehler darf kein Worker im Hintergrund weiterlaufen.
+async function calculate(graph: ElkNode, signal?: AbortSignal): Promise<ElkNode> {
+  signal?.throwIfAborted()
+  const worker = new Worker(workerUrl)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let abort: (() => void) | undefined
+  try {
+    const failure = new Promise<never>((_, reject) => {
+      abort = () => reject(signal?.reason)
+      signal?.addEventListener('abort', abort, { once: true })
+      const failed = () => reject(new Error('Die Layout-Berechnung konnte nicht geladen werden. Bitte lade die Seite neu.'))
+      worker.addEventListener('error', failed)
+      worker.addEventListener('messageerror', failed)
+      timer = setTimeout(() => reject(new Error('Die Layout-Berechnung dauert zu lange. Das Diagramm bleibt unverändert.')), 25_000)
+    })
+    const elk = new ELK({ workerFactory: () => worker, algorithms: ['layered'] })
+    return await Promise.race([elk.layout(graph), failure])
+  } finally {
+    clearTimeout(timer)
+    if (abort) signal?.removeEventListener('abort', abort)
+    worker.terminate()
+  }
 }
 
-function children(root: Element, localName?: string) {
-  return Array.from(root.children).filter((element) => !localName || element.localName === localName)
+function readBounds(shape: Element, size = 0): Bounds {
+  const box = children(shape, 'Bounds')[0]
+  if (!box) throw new Error('Das Diagramm enthält ein Element ohne Position.')
+  return {
+    x: parseNumber(box.getAttribute('x'), 0),
+    y: parseNumber(box.getAttribute('y'), 0),
+    width: parseNumber(box.getAttribute('width'), size || 120),
+    height: parseNumber(box.getAttribute('height'), size || 80)
+  }
 }
 
-function number(value: string | null, fallback: number) {
-  const parsed = Number(value)
-  return Number.isFinite(parsed) ? parsed : fallback
+function move(element: Element, dx: number, dy: number) {
+  element.setAttribute('x', String(parseNumber(element.getAttribute('x'), 0) + dx))
+  element.setAttribute('y', String(parseNumber(element.getAttribute('y'), 0) + dy))
 }
 
-export async function layoutBpmnXml(xml: string): Promise<string> {
+function position(shape: Element, box: Bounds) {
+  const original = readBounds(shape)
+  const bounds = children(shape, 'Bounds')[0]!
+  for (const [key, value] of Object.entries(box)) bounds.setAttribute(key, String(value))
+  for (const label of children(shape, 'BPMNLabel')) {
+    for (const text of children(label, 'Bounds')) move(text, box.x - original.x, box.y - original.y)
+  }
+}
+
+function route(edge: Element, source: Bounds, target: Bounds) {
+  const points = sequencePath(source, target)
+  for (const waypoint of children(edge, 'waypoint')) waypoint.remove()
+  const label = children(edge, 'BPMNLabel')[0]
+  for (const [x, y] of points) {
+    const waypoint = edge.ownerDocument.createElementNS(DI_NS, 'di:waypoint')
+    waypoint.setAttribute('x', String(Math.round(x)))
+    waypoint.setAttribute('y', String(Math.round(y)))
+    edge.insertBefore(waypoint, label ?? null)
+  }
+  // Den Text der Kante erhalten, die Position am neuen Verlauf neu bestimmen lassen.
+  if (label) children(label, 'Bounds')[0]?.remove()
+}
+
+export async function layoutBpmnXml(xml: string, processRef: string, signal?: AbortSignal): Promise<string> {
   if (typeof DOMParser === 'undefined') throw new Error('Das BPMN-Layout ist nur im Browser verfügbar.')
-  const { default: ELK } = await import('elkjs/lib/elk.bundled.js')
   const document = new DOMParser().parseFromString(xml, 'application/xml')
   if (all(document, 'parsererror').length) throw new Error('Das BPMN-Dokument ist ungültig.')
+  const process = all(document, 'process').find(item => item.getAttribute('id') === processRef)
+  const plane = processPlanes(document).get(processRef)
+  if (!process || !plane) throw new Error('Zu diesem Prozess fehlt das Diagramm.')
+  const shapes = new Map(children(plane, 'BPMNShape').map(shape => [shape.getAttribute('bpmnElement'), shape]))
+  const edges = new Map(children(plane, 'BPMNEdge').map(edge => [edge.getAttribute('bpmnElement'), edge]))
+  const nodes = children(process).filter(node => nodeNames.has(node.localName) && shapes.has(node.id))
+  const attachments = new Map(nodes.filter(node => node.hasAttribute('attachedToRef'))
+    .map(node => [node.id, node.getAttribute('attachedToRef')!]))
+  const boxes = new Map(nodes.filter(node => !attachments.has(node.id)).map(node => [
+    node.id, readBounds(shapes.get(node.id)!, node.localName.endsWith('Event') ? 36 : node.localName.endsWith('Gateway') ? 50 : 0)
+  ]))
+  if (!boxes.size) throw new Error('Füge zuerst einen Schritt zum Diagramm hinzu.')
 
-  const shapes = new Map<string, Element>()
-  for (const shape of all(document, 'BPMNShape')) {
-    const id = shape.getAttribute('bpmnElement')
-    if (id) shapes.set(id, shape)
-  }
-  const edgeShapes = new Map<string, Element>()
-  for (const edge of all(document, 'BPMNEdge')) {
-    const id = edge.getAttribute('bpmnElement')
-    if (id) edgeShapes.set(id, edge)
-  }
+  const participant = all(document, 'participant').find(item => item.getAttribute('processRef') === processRef && shapes.has(item.id))
+  const pool = participant && shapes.get(participant.id)
+  const poolBox = pool && readBounds(pool)
+  const lanes = children(process, 'laneSet').flatMap(set => children(set, 'lane')).flatMap(lane => {
+    const shape = shapes.get(lane.id)
+    if (!shape) return []
+    if (shape.getAttribute('isHorizontal') === 'false' || children(lane, 'childLaneSet').length) {
+      throw new Error('Bitte ordne verschachtelte oder senkrechte Bahnen direkt im Designer an.')
+    }
+    const members = children(lane, 'flowNodeRef').flatMap(ref => boxes.get(ref.textContent?.trim() ?? '') ?? [])
+    return [{ shape, box: readBounds(shape), members }]
+  }).sort((a, b) => a.box.y - b.box.y)
 
-  for (const process of all(document, 'process')) {
-    const nodes = children(process).filter((element) => FLOW_NODE_NAMES.has(element.localName) && element.getAttribute('id'))
-    if (!nodes.length) continue
-    const laneByNode = new Map<string, Element>()
-    const lanes = all(process, 'lane')
-    for (const lane of lanes) {
-      for (const reference of children(lane, 'flowNodeRef')) {
-        const id = reference.textContent?.trim()
-        if (id) laneByNode.set(id, lane)
+  const flows = children(process, 'sequenceFlow')
+  const result = await calculate({
+    id: 'layout-' + processRef,
+    layoutOptions: {
+      'elk.algorithm': 'layered', 'elk.direction': 'RIGHT',
+      'elk.layered.spacing.nodeNodeBetweenLayers': '90', 'elk.spacing.nodeNode': '70',
+      'elk.layered.nodePlacement.strategy': 'NETWORK_SIMPLEX'
+    },
+    children: Array.from(boxes, ([id, box]) => ({ id, width: box.width, height: box.height })),
+    edges: flows.flatMap(flow => {
+      const source = flow.getAttribute('sourceRef') ?? ''
+      const target = flow.getAttribute('targetRef') ?? ''
+      const from = attachments.get(source) ?? source
+      const to = attachments.get(target) ?? target
+      return boxes.has(from) && boxes.has(to) ? [{ id: flow.id, sources: [from], targets: [to] }] : []
+    })
+  }, signal)
+
+  const placed = result.children ?? []
+  const left = Math.min(...placed.map(node => node.x ?? 0))
+  const baseX = lanes.length ? Math.max(...lanes.map(lane => lane.box.x)) + 90 : (poolBox?.x ?? 0) + 80
+  for (const node of placed) {
+    const box = boxes.get(node.id)!
+    box.x = Math.round(baseX + (node.x ?? 0) - left)
+    box.y = Math.round((poolBox?.y ?? 0) + 60 + (node.y ?? 0))
+  }
+  const right = Math.max(...Array.from(boxes.values(), box => box.x + box.width)) + 90
+  let growth = 0
+  for (const { shape, box, members } of lanes) {
+    box.y += growth
+    const height = arrangeLane(members, box.y, box.height)
+    growth += height - box.height
+    position(shape, { ...box, height, width: Math.max(box.width, right - box.x) })
+  }
+  if (pool && poolBox) {
+    const bottom = Math.max(...Array.from(boxes.values(), box => box.y + box.height)) + 40
+    const height = Math.max(poolBox.height + growth, bottom - poolBox.y)
+    const width = Math.max(poolBox.width, right - poolBox.x)
+    for (const other of all(document, 'participant')) {
+      const shape = shapes.get(other.id)
+      if (!shape || shape === pool) continue
+      const box = readBounds(shape)
+      if (box.x < poolBox.x + width && box.x + box.width > poolBox.x && box.y < poolBox.y + height && box.y + box.height > poolBox.y) {
+        throw new Error('Das neue Layout würde einen anderen Pool überdecken. Bitte schaffe im Designer mehr Platz.')
       }
     }
-
-    const graph = {
-      id: `layout-${process.getAttribute('id') || 'process'}`,
-      layoutOptions: {
-        'elk.algorithm': 'layered',
-        'elk.direction': 'RIGHT',
-        'elk.edgeRouting': 'ORTHOGONAL',
-        'elk.layered.spacing.nodeNodeBetweenLayers': '90',
-        'elk.spacing.nodeNode': '70',
-        'elk.layered.nodePlacement.strategy': 'NETWORK_SIMPLEX'
-      },
-      children: nodes.map((node) => {
-        const id = node.getAttribute('id')!
-        const bounds = shapes.get(id) ? all(shapes.get(id)!, 'Bounds')[0] : undefined
-        return {
-          id,
-          width: number(bounds?.getAttribute('width') ?? null, node.localName.endsWith('Event') ? 36 : node.localName.endsWith('Gateway') ? 50 : 120),
-          height: number(bounds?.getAttribute('height') ?? null, node.localName.endsWith('Event') ? 36 : node.localName.endsWith('Gateway') ? 50 : 80)
-        }
-      }),
-      edges: children(process, 'sequenceFlow').flatMap((flow) => {
-        const id = flow.getAttribute('id')
-        const source = flow.getAttribute('sourceRef')
-        const target = flow.getAttribute('targetRef')
-        return id && source && target && nodes.some((node) => node.getAttribute('id') === source) && nodes.some((node) => node.getAttribute('id') === target)
-          ? [{ id, sources: [source], targets: [target] }]
-          : []
-      })
-    }
-
-    const result = await new ELK().layout(graph)
-    const layoutNodes = new Map((result.children ?? []).map((node) => [node.id, node]))
-    const laneBounds = new Map<string, { x: number; y: number; width: number; height: number }>()
-    for (const lane of lanes) {
-      const id = lane.getAttribute('id')
-      const bounds = id && shapes.get(id) ? all(shapes.get(id)!, 'Bounds')[0] : undefined
-      if (!id || !bounds) continue
-      laneBounds.set(id, {
-        x: number(bounds.getAttribute('x'), 0),
-        y: number(bounds.getAttribute('y'), 0),
-        width: number(bounds.getAttribute('width'), 1200),
-        height: number(bounds.getAttribute('height'), 160)
-      })
-    }
-
-    const minX = Math.min(...[...layoutNodes.values()].map((node) => node.x ?? 0))
-    const baseX = laneBounds.size ? Math.min(...laneBounds.values().map((bounds) => bounds.x)) + 90 : 80
-    const positions = new Map<string, { x: number; y: number; width: number; height: number }>()
-    for (const node of nodes) {
-      const id = node.getAttribute('id')!
-      const laidOut = layoutNodes.get(id)
-      const shape = shapes.get(id)
-      const bounds = shape ? all(shape, 'Bounds')[0] : undefined
-      if (!laidOut || !bounds) continue
-      const width = number(bounds.getAttribute('width'), laidOut.width ?? 120)
-      const height = number(bounds.getAttribute('height'), laidOut.height ?? 80)
-      const lane = laneByNode.get(id)
-      const laneBox = lane?.getAttribute('id') ? laneBounds.get(lane.getAttribute('id')!) : undefined
-      const x = Math.round(baseX + (laidOut.x ?? 0) - minX)
-      const y = Math.round(laneBox
-        ? laneBox.y + Math.max(8, (laneBox.height - height) / 2)
-        : 80 + (laidOut.y ?? 0))
-      bounds.setAttribute('x', String(x))
-      bounds.setAttribute('y', String(y))
-      positions.set(id, { x, y, width, height })
-    }
-
-    const right = Math.max(...[...positions.values()].map((position) => position.x + position.width), baseX + 900) + 100
-    for (const [id, bounds] of laneBounds) {
-      const shapeBounds = all(shapes.get(id)!, 'Bounds')[0]
-      if (shapeBounds) shapeBounds.setAttribute('width', String(Math.max(bounds.width, right - bounds.x)))
-    }
-    for (const participant of all(document, 'participant')) {
-      if (participant.getAttribute('processRef') !== process.getAttribute('id')) continue
-      const id = participant.getAttribute('id')
-      const participantBounds = id && shapes.get(id) ? all(shapes.get(id)!, 'Bounds')[0] : undefined
-      if (participantBounds) {
-        const x = number(participantBounds.getAttribute('x'), 0)
-        participantBounds.setAttribute('width', String(Math.max(number(participantBounds.getAttribute('width'), 0), right - x)))
-      }
-    }
-
-    for (const flow of children(process, 'sequenceFlow')) {
-      const edge = flow.getAttribute('id') ? edgeShapes.get(flow.getAttribute('id')!) : undefined
-      const source = flow.getAttribute('sourceRef') ? positions.get(flow.getAttribute('sourceRef')!) : undefined
-      const target = flow.getAttribute('targetRef') ? positions.get(flow.getAttribute('targetRef')!) : undefined
-      if (!edge || !source || !target) continue
-      for (const waypoint of children(edge).filter((item) => item.localName === 'waypoint')) waypoint.remove()
-      const forward = target.x >= source.x
-      const start = { x: forward ? source.x + source.width : source.x, y: source.y + source.height / 2 }
-      const end = { x: forward ? target.x : target.x + target.width, y: target.y + target.height / 2 }
-      const middleX = Math.round((start.x + end.x) / 2)
-      const points = Math.abs(start.y - end.y) < 2
-        ? [start, end]
-        : [start, { x: middleX, y: start.y }, { x: middleX, y: end.y }, end]
-      for (const point of points) {
-        const waypoint = document.createElementNS(DI_NS, 'di:waypoint')
-        waypoint.setAttribute('x', String(Math.round(point.x)))
-        waypoint.setAttribute('y', String(Math.round(point.y)))
-        const label = children(edge).find((item) => item.localName === 'BPMNLabel')
-        edge.insertBefore(waypoint, label ?? null)
-      }
-    }
+    position(pool, { ...poolBox, width, height })
   }
 
+  // Randereignisse und aufgeklappte Teilprozesse mit der Aktivität bewegen.
+  const offsets = new Map<string, { dx: number; dy: number }>()
+  for (const node of nodes) {
+    const box = boxes.get(node.id)
+    if (!box) continue
+    const shape = shapes.get(node.id)!
+    const old = readBounds(shape)
+    const dx = box.x - old.x
+    const dy = box.y - old.y
+    offsets.set(node.id, { dx, dy })
+    position(shape, box)
+    if (node.localName !== 'subProcess') continue
+    for (const child of node.querySelectorAll('[id]')) {
+      const item = shapes.get(child.id) ?? edges.get(child.id)
+      if (!item) continue
+      for (const point of [...all(item, 'Bounds'), ...children(item, 'waypoint')]) move(point, dx, dy)
+    }
+  }
+  for (const [id, host] of attachments) {
+    const shift = offsets.get(host)
+    if (!shift) continue
+    const shape = shapes.get(id)!
+    const box = readBounds(shape, 36)
+    box.x += shift.dx
+    box.y += shift.dy
+    position(shape, box)
+    boxes.set(id, box)
+    offsets.set(id, shift)
+  }
+  for (const flow of flows) {
+    const edge = edges.get(flow.id)
+    const source = boxes.get(flow.getAttribute('sourceRef') ?? '')
+    const target = boxes.get(flow.getAttribute('targetRef') ?? '')
+    if (edge && source && target) route(edge, source, target)
+  }
+  // Nachrichten zwischen Pools bleiben am bewegten Schritt angedockt.
+  for (const link of [...all(document, 'messageFlow'), ...children(process, 'association')]) {
+    const edge = edges.get(link.id)
+    if (!edge) continue
+    const points = children(edge, 'waypoint')
+    for (const [key, point] of [['sourceRef', points[0]], ['targetRef', points.at(-1)]] as const) {
+      const offset = offsets.get(link.getAttribute(key) ?? '')
+      if (point && offset) move(point, offset.dx, offset.dy)
+    }
+  }
   return new XMLSerializer().serializeToString(document)
 }

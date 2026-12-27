@@ -1,10 +1,44 @@
 <script setup lang="ts">
 const route = useRoute()
+const { bindStorage, storageProblem } = useProcessMap()
+bindStorage()
 const config = useRuntimeConfig()
+const expired = useState('session-expired', () => false)
+const health = usePlatformHealth()
+const { label: healthLabel, state: healthState } = health
+onMounted(health.refresh)
+useVisiblePolling(health.refresh)
 const mobileNavOpen = ref(false)
+const navToggle = ref<HTMLButtonElement>()
+const navClose = ref<HTMLButtonElement>()
+const mobile = ref(false)
+let media: MediaQueryList | undefined
+
+function syncMobile() {
+  mobile.value = Boolean(media?.matches)
+  if (!mobile.value) mobileNavOpen.value = false
+}
+
+onMounted(() => {
+  media = window.matchMedia('(max-width: 980px)')
+  syncMobile()
+  media.addEventListener('change', syncMobile)
+})
+onBeforeUnmount(() => media?.removeEventListener('change', syncMobile))
+
+function closeNavigation() {
+  if (!mobileNavOpen.value || tourNavigation.value) return
+  mobileNavOpen.value = false
+  nextTick(() => navToggle.value?.focus())
+}
+
+function openNavigation() {
+  mobileNavOpen.value = true
+  nextTick(() => navClose.value?.focus())
+}
 const sidebarCollapsed = ref(false)
 const onboardingTour = ref<{ start: () => void }>()
-let collapsedBeforeTour = false
+const tourNavigation = ref(false)
 
 const apiDocsUrl = computed(() => {
   const apiBase = String(config.public.apiBase || '').replace(/\/+$/, '')
@@ -47,21 +81,16 @@ const pageTitle = computed(() => {
   return 'safAIr'
 })
 
-watch(() => route.path, () => { mobileNavOpen.value = false })
+useHead({ title: () => pageTitle.value + ' · safAIr', htmlAttrs: { lang: 'de' } })
+watch(() => route.fullPath, () => { mobileNavOpen.value = false })
 
 function toggleSidebar() {
   sidebarCollapsed.value = !sidebarCollapsed.value
 }
 
 function handleTourNavigation(visible: boolean) {
-  if (visible) {
-    collapsedBeforeTour = sidebarCollapsed.value
-    sidebarCollapsed.value = false
-    if (window.innerWidth <= 980) mobileNavOpen.value = true
-  } else {
-    mobileNavOpen.value = false
-    sidebarCollapsed.value = collapsedBeforeTour
-  }
+  tourNavigation.value = visible
+  mobileNavOpen.value = visible && mobile.value
 }
 
 onMounted(() => {
@@ -75,20 +104,21 @@ watch(sidebarCollapsed, (value) => {
 </script>
 
 <template>
-  <div class="app-shell" :class="{ 'app-shell--collapsed': sidebarCollapsed }">
-    <div v-if="mobileNavOpen" class="nav-backdrop" @click="mobileNavOpen = false" />
+  <div class="app-shell" :class="{ 'app-shell--collapsed': sidebarCollapsed && !tourNavigation }" @keydown.esc="closeNavigation">
+    <a class="skip-main" href="#main-content">Zum Inhalt</a>
+    <div v-if="mobileNavOpen" class="nav-backdrop" @click="closeNavigation" />
 
-    <aside class="sidebar" data-onboarding="sidebar-shell" :class="{ 'sidebar--open': mobileNavOpen, 'sidebar--collapsed': sidebarCollapsed }">
+    <aside id="navigation" :inert="mobile && !mobileNavOpen" class="sidebar" data-onboarding="sidebar-shell" :class="{ 'sidebar--open': mobileNavOpen, 'sidebar--collapsed': sidebarCollapsed && !tourNavigation }">
       <div class="brand-block">
-        <NuxtLink to="/" class="brand" aria-label="safAIr Startseite">
-          <span class="brand-mark">sA</span>
+        <NuxtLink to="/" class="brand" :aria-label="sidebarCollapsed && !mobile && !tourNavigation ? 'safAIr Startseite' : undefined" title="Startseite">
+          <span aria-hidden="true" class="brand-mark">sA</span>
           <span>
             <strong>saf<span>AI</span>r</strong>
             <small>AI Governance</small>
           </span>
         </NuxtLink>
-        <button class="mobile-close" aria-label="Navigation schließen" @click="mobileNavOpen = false">×</button>
-        <button class="sidebar-collapse" data-onboarding="sidebar-collapse" :aria-label="sidebarCollapsed ? 'Sidebar ausklappen' : 'Sidebar einklappen'" :title="sidebarCollapsed ? 'Sidebar ausklappen' : 'Sidebar einklappen'" @click="toggleSidebar">{{ sidebarCollapsed ? '›' : '‹' }}</button>
+        <button ref="navClose" class="mobile-close" aria-label="Navigation schließen" @click="closeNavigation">×</button>
+        <button class="sidebar-collapse" data-onboarding="sidebar-collapse" :aria-expanded="!sidebarCollapsed" :aria-label="sidebarCollapsed ? 'Sidebar ausklappen' : 'Sidebar einklappen'" :title="sidebarCollapsed ? 'Sidebar ausklappen' : 'Sidebar einklappen'" @click="toggleSidebar">{{ sidebarCollapsed ? '›' : '‹' }}</button>
       </div>
 
       <nav class="side-nav" aria-label="Hauptnavigation">
@@ -104,8 +134,8 @@ watch(sidebarCollapsed, (value) => {
             :key="item.to"
             :to="item.to"
             class="nav-item"
-            :title="sidebarCollapsed ? item.label : undefined"
-            :data-onboarding="item.to === '/' ? 'dashboard-link' : item.to === '/process-map' ? 'process-map-link' : item.to === '/monitoring' ? 'monitoring-link' : undefined"
+            :aria-label="item.label" :title="sidebarCollapsed ? item.label : undefined"
+            :data-onboarding="item.to === '/' ? 'dashboard-link' : item.to === '/process-map' ? 'process-map-link' : item.to === '/monitoring' ? 'monitoring-link' : item.to === '/playground' ? 'playground-link' : undefined"
           >
             <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <template v-if="item.icon === 'dashboard'">
@@ -147,7 +177,7 @@ watch(sidebarCollapsed, (value) => {
         </section>
         <section class="nav-group">
           <p class="nav-group-label">Entwicklung</p>
-          <a :href="apiDocsUrl" class="nav-item" data-onboarding="api-docs-link">
+          <a :href="apiDocsUrl" class="nav-item" aria-label="API-Dokumentation" data-onboarding="api-docs-link">
             <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="m8 9-4 3 4 3M16 9l4 3-4 3M14 5l-4 14" />
             </svg>
@@ -157,7 +187,7 @@ watch(sidebarCollapsed, (value) => {
       </nav>
 
       <div class="sidebar-footer">
-        <div class="system-indicator"><span /> Systeme betriebsbereit</div>
+        <div class="system-indicator" :data-health="healthState"><span /> {{ healthLabel }}</div>
         <p>Governance Workspace</p>
         <button
           class="onboarding-restart"
@@ -172,10 +202,10 @@ watch(sidebarCollapsed, (value) => {
       </div>
     </aside>
 
-    <div class="workspace">
+    <div class="workspace" :inert="mobile && mobileNavOpen">
       <header class="topbar">
         <div class="topbar-left">
-          <button class="mobile-menu" aria-label="Navigation öffnen" @click="mobileNavOpen = true">
+          <button ref="navToggle" class="mobile-menu" aria-label="Navigation öffnen" aria-controls="navigation" :aria-expanded="mobileNavOpen" @click="openNavigation">
             <span /><span /><span />
           </button>
           <div>
@@ -184,20 +214,29 @@ watch(sidebarCollapsed, (value) => {
           </div>
         </div>
         <div class="topbar-actions">
-          <NuxtLink to="/monitoring" class="topbar-link topbar-monitor"><span /> Live Monitoring</NuxtLink>
+          <NuxtLink to="/monitoring" class="topbar-link topbar-monitor" :data-health="healthState" :title="healthLabel"><span /> {{ healthState === 'ok' ? 'Live Monitoring' : healthLabel }}</NuxtLink>
           <form action="/auth/logout" method="post" class="logout-form">
             <button class="user-avatar" title="Sicher abmelden" aria-label="Abmelden"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 3v8" /><path d="M6.3 6.8a8 8 0 1 0 11.4 0" /></svg><span>Abmelden</span></button>
           </form>
         </div>
       </header>
 
-      <main class="main">
+      <main id="main-content" class="main" tabindex="-1">
+        <div v-if="expired" role="alert" class="tool-message tool-message--warn session-notice">
+          Deine Sitzung ist abgelaufen. Sichere offene Änderungen vor der Anmeldung.
+          <a class="tool-link" :href="'/login?next=' + encodeURIComponent(route.fullPath)">Erneut anmelden</a>
+        </div>
+        <div v-if="storageProblem && route.path !== '/process-map'" class="tool-message tool-message--warn session-notice" role="alert">
+          Die lokale Prozesskarte konnte nicht geladen oder gespeichert werden.
+          <NuxtLink class="tool-link" to="/process-map">Speicherstatus prüfen</NuxtLink>
+        </div>
         <NuxtPage />
       </main>
     </div>
 
     <OnboardingTour
       ref="onboardingTour"
+      :auto-start="route.path === '/'"
       :version="2"
       @navigation-visibility="handleTourNavigation"
     />
@@ -205,7 +244,8 @@ watch(sidebarCollapsed, (value) => {
 </template>
 
 <style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap');
+@import '@fontsource-variable/dm-sans';
+@import '@fontsource-variable/space-grotesk';
 
 :root {
   --ink: #171714;
@@ -224,17 +264,17 @@ watch(sidebarCollapsed, (value) => {
   --border-strong: rgba(23, 23, 20, 0.42);
   --text: var(--ink);
   --muted: #66655e;
-  --muted-light: #89877f;
+  --muted-light: #5e5d57;
   --accent: var(--blue);
   --accent-dark: #4159e8;
   --accent-soft: rgba(92, 118, 255, 0.11);
   --navy: var(--ink);
   --navy-soft: #282824;
-  --ok: #168a5b;
+  --ok: #0c7049;
   --ok-soft: #eaf8f1;
-  --warn: #d98212;
+  --warn: #955406;
   --warn-soft: #fff5e5;
-  --err: #d64242;
+  --err: #b13138;
   --err-soft: #fff0f0;
   --purple: #7557d3;
   --purple-soft: rgba(117, 87, 211, 0.1);
@@ -251,7 +291,7 @@ body {
   overflow-x: hidden;
   background: var(--bg);
   color: var(--text);
-  font-family: 'DM Sans', 'Helvetica Neue', Arial, sans-serif;
+  font-family: 'DM Sans Variable', 'Helvetica Neue', Arial, sans-serif;
   font-size: 16px;
   -webkit-font-smoothing: antialiased;
 }
@@ -307,13 +347,13 @@ a { color: inherit; }
   place-items: center;
   background: var(--ink);
   color: var(--acid);
-  font-family: 'Space Grotesk', sans-serif;
+  font-family: 'Space Grotesk Variable', sans-serif;
   font-size: 12px;
   font-weight: 800;
   text-transform: uppercase;
 }
-.brand strong { display: block; color: var(--ink); font-family: 'Space Grotesk', sans-serif; font-size: 19px; font-weight: 650; line-height: .95; letter-spacing: -.8px; }
-.brand strong span { color: var(--blue); }
+.brand strong { display: block; color: var(--ink); font-family: 'Space Grotesk Variable', sans-serif; font-size: 19px; font-weight: 650; line-height: .95; letter-spacing: -.8px; }
+.brand strong span { color: #3044b6; }
 .brand small { display: block; margin-top: 5px; color: #53524c; font-size: 10px; font-weight: 700; letter-spacing: 1.05px; text-transform: uppercase; }
 
 .side-nav { padding: 18px 12px 24px; flex: 1; background: rgba(255,255,255,.12); }
@@ -342,7 +382,7 @@ a { color: inherit; }
 .sidebar-footer { padding: 16px 20px 20px; border-top: 1px solid var(--border-strong); background: rgba(23,23,20,.055); }
 .system-indicator { display: flex; align-items: center; gap: 8px; color: var(--ink); font-size: 10.5px; font-weight: 750; letter-spacing: .04em; text-transform: uppercase; }
 .system-indicator span { width: 7px; height: 7px; border-radius: 50%; background: var(--acid); box-shadow: 0 0 0 1px var(--ink); }
-.sidebar-footer p { margin: 8px 0 0 15px; color: #5c5a54; font-size: 10.5px; }
+.sidebar-footer p { margin: 8px 0 0 15px; color: #515049; font-size: 10.5px; }
 .onboarding-restart {
   width: 100%;
   min-height: 34px;
@@ -374,7 +414,7 @@ a { color: inherit; }
   backdrop-filter: blur(18px);
 }
 .topbar-left { display: flex; align-items: center; gap: 13px; color: var(--text); font-size: 12px; font-weight: 750; letter-spacing: .045em; text-transform: uppercase; }
-.breadcrumb { margin-right: 5px; color: var(--blue); font-weight: 800; }
+.breadcrumb { margin-right: 5px; color: #3044b6; font-weight: 800; }
 .topbar-actions { display: flex; align-items: center; gap: 18px; }
 .topbar-link { color: var(--ink); font-size: 10.5px; font-weight: 800; letter-spacing: .05em; text-decoration: none; text-transform: uppercase; }
 .topbar-link:hover { color: var(--blue); }
@@ -389,7 +429,7 @@ a { color: inherit; }
 
 .main { width: 100%; min-width: 0; max-width: 1540px; margin: 0 auto; padding: 38px 40px 64px; }
 
-h1, h2, h3, h4 { font-family: 'Space Grotesk', 'Helvetica Neue', Arial, sans-serif; font-weight: 560; letter-spacing: -0.052em; }
+h1, h2, h3, h4 { font-family: 'Space Grotesk Variable', 'Helvetica Neue', Arial, sans-serif; font-weight: 560; letter-spacing: -0.052em; }
 h1 { margin: 0; max-width: 100%; overflow-wrap: anywhere; font-size: clamp(34px, 3.3vw, 52px); line-height: .98; }
 h2 { font-size: 19px; }
 h3 { font-size: 15px; }
@@ -424,7 +464,7 @@ button, .button {
   text-transform: uppercase;
   text-decoration: none;
   cursor: pointer;
-  transition: 160ms ease;
+  transition: transform 160ms ease, color 160ms ease, background-color 160ms ease, border-color 160ms ease;
 }
 button:hover, .button:hover { background: var(--acid); border-color: var(--ink); color: var(--ink); transform: translateY(-2px); }
 button:disabled { opacity: 0.5; cursor: default; transform: none; }
@@ -459,6 +499,15 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 ::selection { color: var(--ink); background: var(--acid); }
 
 .nav-backdrop { display: none; }
+.session-notice { margin-bottom: 20px; }
+.skip-main { position: fixed; top: -100px; left: 16px; z-index: 99; padding: 12px; color: var(--ink); background: var(--acid); }
+.skip-main:focus { top: 10px; }
+.main:focus { outline: none; }
+[data-health="warn"] > span { background: #ffb64a; }
+[data-health="error"] > span { background: #e85c57; }
+[data-health="pending"] > span { background: #bbb8ae; }
+button:disabled:hover { transform: none; }
+
 
 @media (max-width: 980px) {
   .sidebar, .sidebar--collapsed { width: 244px; transform: translateX(-100%); box-shadow: 20px 0 50px rgba(23,23,20,.2); }
@@ -491,6 +540,6 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
+  *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
 }
 </style>
