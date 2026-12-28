@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { analyzeDataFlowGaps, calculateProcessMetrics, createComplexDemoProcesses, dataFlowIssues, synchronizeExecutionModeForModelTool, type BusinessProcess, type DataFlow, type ProcessStep } from '../app/composables/useProcessMap'
+import { calculateProcessMetrics, metricPercent, createComplexDemoProcesses, synchronizeExecutionModeForModelTool, type BusinessProcess, type DataFlow, type ProcessStep } from '../app/composables/useProcessMap'
+import { governanceActions } from '../app/utils/actions'
+import { analyzeDataFlowGaps, flowReview } from '../app/utils/flowReview'
 
 function step(overrides: Partial<ProcessStep>): ProcessStep {
   return {
@@ -62,6 +64,40 @@ function process(steps: ProcessStep[], relations: BusinessProcess['relations'] =
 }
 
 describe('Management-KPIs', () => {
+  it('unterscheidet 0 % von einer fehlenden Bezugsgröße', () => {
+    const metrics = calculateProcessMetrics([step({ executionMode: 'rule_automated' })])
+    expect(metricPercent(metrics.aiShare, metrics.activities)).toBe('0%')
+    expect(metricPercent(metrics.humanOversight, metrics.aiActivities)).toBe('–')
+    expect(metricPercent(metrics.automationPotential, metrics.manualActivities)).toBe('–')
+    expect(metricPercent(0, calculateProcessMetrics([]).activities)).toBe('–')
+  })
+
+  it('zeigt kleine Anteile und einzelne fehlende Kontrollen auch in großen Karten', () => {
+    const steps = Array.from({ length: 201 }, (_, i) => step({
+      id: String(i), control: i ? 'Geprüft' : '', executionMode: i ? 'manual' : 'ai_assisted'
+    }))
+    const metrics = calculateProcessMetrics(steps)
+    expect(metrics.governedActivities).toBe(200)
+    expect(metricPercent(metrics.governanceScore, metrics.activities, '')).toBe('>99')
+    expect(metricPercent(metrics.aiShare, metrics.activities)).toBe('<1%')
+    expect(metricPercent(0, 1000)).toBe('0%')
+    expect(metricPercent(100, 1000)).toBe('100%')
+    expect(metricPercent(99.5, 200)).toBe('>99%')
+    expect(metricPercent(0.5, 200)).toBe('1%')
+  })
+
+  it('trennt eine fehlende Freigabe vom reinen Pilotstatus eines Werkzeugs', () => {
+    const steps = [
+      step({ id: 'ohne', owner: 'Noch nicht zugewiesen', control: '' }),
+      step({ id: 'pilot', risk: 'high', toolIds: ['claude'], humanApproval: true }),
+      step({ id: 'beide', risk: 'high', toolIds: ['claude'], humanApproval: false })
+    ]
+    const items = governanceActions([process(steps)], [])
+    expect(items.filter(item => item.affectsScore).map(item => item.query.step).sort()).toEqual(['beide', 'ohne'])
+    expect(items.some(item => item.query.step === 'pilot')).toBe(true)
+    expect(calculateProcessMetrics(steps).governedActivities).toBe(1)
+  })
+
   it('trennt regelbasierte Automatisierung und KI', () => {
     const metrics = calculateProcessMetrics([
       step({ id: 'manual' }),
@@ -82,7 +118,8 @@ describe('Management-KPIs', () => {
       step({ id: 'full', automationPotential: 'full' }),
       step({ id: 'automated', executionMode: 'rule_automated', automationPotential: 'full' })
     ])
-    expect(metrics.automationPotential).toBe(67)
+    expect(metrics.automationPotential).toBeCloseTo(66.67)
+    expect(metricPercent(metrics.automationPotential, metrics.manualActivities)).toBe('67%')
   })
 
   it('schließt Events und Gateways aus dem Nenner aus', () => {
@@ -140,7 +177,7 @@ describe('Management-KPIs', () => {
       controlStatus: 'review_required'
     })
 
-    expect(dataFlowIssues(flow)).toEqual(expect.arrayContaining(['Owner fehlt', 'Externe Kontrolle prüfen', 'PII-Schutz fehlt']))
+    expect(flowReview(flow).reasons).toEqual(expect.arrayContaining(['Owner fehlt', 'Externe Kontrolle prüfen', 'PII-Schutz fehlt']))
     expect(analyzeDataFlowGaps(portfolio, [flow]).map((gap) => gap.type)).toEqual(expect.arrayContaining([
       'external_uncontrolled',
       'personal_unprotected',

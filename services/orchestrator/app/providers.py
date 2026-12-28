@@ -4,8 +4,12 @@ import asyncio
 import os
 
 import httpx
+from pydantic import AnyHttpUrl, TypeAdapter
+
+from .policies import ModelName
 
 TIMEOUT = 120.0
+_model_id = TypeAdapter(ModelName)
 
 
 class ProviderConfigurationError(RuntimeError):
@@ -13,7 +17,16 @@ class ProviderConfigurationError(RuntimeError):
 
 
 def _ollama_url() -> str:
-    return os.environ.get("OLLAMA_URL", "").strip().rstrip("/")
+    value = os.environ.get("OLLAMA_URL", "").strip()
+    if not value:
+        raise ProviderConfigurationError("Ollama nicht konfiguriert (OLLAMA_URL).")
+    try:
+        url = AnyHttpUrl(value)
+        if "://" in value and url.port != 0 and url.query is None and url.fragment is None:
+            return str(url).rstrip("/")
+    except ValueError:
+        pass
+    raise ProviderConfigurationError("OLLAMA_URL muss eine gültige HTTP- oder HTTPS-Basisadresse sein.")
 
 
 async def provider_infos() -> list[dict]:
@@ -43,14 +56,21 @@ async def _provider_info(client: httpx.AsyncClient, name: str, title: str, varia
             )
         response.raise_for_status()
         data = response.json()
-        models = [m["name"] for m in data["models"]] if name == "ollama" else [m["id"] for m in data["data"]]
-        if not all(isinstance(model, str) and model for model in models):
+        if not isinstance(data, dict) or data.get("error") is not None:
             raise ValueError("Keine gültige Modellliste")
+        entries, field = (data["models"], "name") if name == "ollama" else (data["data"], "id")
+        if not isinstance(entries, list):
+            raise ValueError("Keine gültige Modellliste")
+        # Nur IDs anbieten, die sich unverändert als Chat-Modell verwenden lassen.
+        # Das erste Modell ist die Vorauswahl im Editor.
+        models = list(dict.fromkeys(_model_id.validate_python(entry[field]) for entry in entries))
         if name == "openai":
             models = sorted(model for model in models if model.startswith(("gpt-", "o")) and not any(
                 word in model for word in ("transcribe", "realtime", "tts", "image", "audio")
             ))
-    except (httpx.HTTPError, ValueError, TypeError, KeyError) as error:
+    except ProviderConfigurationError as error:
+        return {**info, "status": "error", "detail": str(error)}
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError, KeyError) as error:
         if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 401:
             return {**info, "status": "error", "detail": f"Zugriff abgelehnt. Bitte {variable} prüfen."}
         # Manche API-Schlüssel erlauben Chat, aber keinen Abruf der Modellliste.
@@ -63,18 +83,39 @@ async def _provider_info(client: httpx.AsyncClient, name: str, title: str, varia
     return {**info, "status": "ready", "models": models, "detail": f"{len(models)} Modelle verfügbar"}
 
 
+def _answer_text(content: object) -> str:
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Keine lesbare Modellantwort")
+    # JSON kann einzelne UTF-16-Surrogate enthalten. Solche Antworten lassen
+    # sich weder im Verlauf noch in einer nachfolgenden Prüfung übertragen.
+    content.encode("utf-8")
+    return content
+
+
+def _assistant_message(message: object) -> str:
+    if (not isinstance(message, dict) or message.get("role", "assistant") != "assistant"
+            or message.get("tool_calls") or message.get("function_call")):
+        raise ValueError("Keine abgeschlossene Assistentenantwort")
+    return _answer_text(message.get("content"))
+
+
 def chat(provider: str, model: str, messages: list[dict]) -> str:
     """Führt einen Chat-Call aus. messages: [{role: user|assistant|system, content: str}]"""
     if provider == "ollama":
-        if not _ollama_url():
-            raise ProviderConfigurationError("Ollama nicht konfiguriert (OLLAMA_URL).")
         r = httpx.post(
             f"{_ollama_url()}/api/chat",
             json={"model": model, "messages": messages, "stream": False},
             timeout=TIMEOUT,
         )
         r.raise_for_status()
-        return r.json()["message"]["content"]
+        data = r.json()
+        if (not isinstance(data, dict) or data.get("error") is not None or data.get("done", True) is not True
+                or data.get("done_reason") not in (None, "stop")):
+            raise ValueError("Keine vollständige Modellantwort")
+        actual = data.get("model", model)
+        if not isinstance(actual, str) or actual.strip().removesuffix(":latest") != model.removesuffix(":latest"):
+            raise ValueError("Antwort eines anderen Modells")
+        return _assistant_message(data.get("message"))
 
     if provider == "openai":
         key = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -87,7 +128,13 @@ def chat(provider: str, model: str, messages: list[dict]) -> str:
             timeout=TIMEOUT,
         )
         r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"]
+        data = r.json()
+        if not isinstance(data, dict) or data.get("error") is not None:
+            raise ValueError("Keine gültige Modellantwort")
+        choice = data["choices"][0]
+        if not isinstance(choice, dict) or choice.get("finish_reason", "stop") != "stop":
+            raise ValueError("Keine vollständige Modellantwort")
+        return _assistant_message(choice.get("message"))
 
     if provider == "anthropic":
         key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
@@ -105,6 +152,17 @@ def chat(provider: str, model: str, messages: list[dict]) -> str:
             timeout=TIMEOUT,
         )
         r.raise_for_status()
-        return "".join(b["text"] for b in r.json()["content"] if b["type"] == "text")
+        data = r.json()
+        if (not isinstance(data, dict) or data.get("error") is not None or data.get("type", "message") != "message"
+                or data.get("role", "assistant") != "assistant"
+                or data.get("stop_reason", "end_turn") not in ("end_turn", "stop_sequence")):
+            raise ValueError("Keine vollständige Modellantwort")
+        blocks = data.get("content")
+        if not isinstance(blocks, list) or not all(
+            isinstance(block, dict) and block.get("type") in ("text", "thinking", "redacted_thinking")
+            for block in blocks
+        ):
+            raise ValueError("Keine abgeschlossene Textantwort")
+        return _answer_text("".join(block["text"] for block in blocks if block["type"] == "text"))
 
     raise ProviderConfigurationError(f"Unbekannter Provider '{provider}'.")

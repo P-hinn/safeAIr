@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { type EngineInfo, engineInventorySchema, toolInventorySchema } from '~/utils/service'
+import { referenceIndex, toolReference } from '~/utils/flowRegister'
 import { providerInventorySchema } from '~/utils/policy'
 
-const { dataFlows, tools } = useProcessMap()
+const { dataFlows, flowLabels, tools, storageProblem, storageLoaded } = useProcessMap()
 const pii = useServiceData('/api/pii/v1/engines', engineInventorySchema)
 const guardrails = useServiceData('/api/guardrails/v1/engines', engineInventorySchema)
 const moderation = useServiceData('/api/moderation/v1/engines', engineInventorySchema)
@@ -38,9 +39,9 @@ const riskLabels = { high: 'hoch', medium: 'mittel', low: 'niedrig' }
 function matches(...fields: string[]) {
   return fields.some(field => field?.toLowerCase().includes(search.value.trim().toLowerCase()))
 }
+const byReference = computed(() => referenceIndex(storageLoaded.value && storageProblem.value !== 'invalid' ? dataFlows.value : []))
 function referencedFlows(id: string) {
-  return dataFlows.value.filter(flow => flow.aiToolId === id || flow.linkedGuardrailIds.includes(id)
-    || (id === 'heuristic' && flow.linkedGuardrailIds.includes('safair-guard')))
+  return byReference.value.get(toolReference(id)) ?? []
 }
 async function reload() {
   await Promise.all(groups.value.map(group => group.source.refresh()))
@@ -92,7 +93,7 @@ async function reload() {
               <a v-if="item.docs_url && item.docs_url.startsWith('https://')" :href="item.docs_url" class="tool-link" target="_blank" rel="noopener noreferrer">Dokumentation ↗</a>
               <details v-if="referencedFlows(item.name).length">
                 <summary>{{ referencedFlows(item.name).length }} Datenflüsse</summary>
-                <NuxtLink v-for="flow in referencedFlows(item.name)" :key="flow.id" class="tool-link" :to="{ path: '/process-map', query: { process: flow.sourceProcessId, flow: flow.id } }">{{ flow.label }}</NuxtLink>
+                <FlowReferences :labels="flowLabels" :flows="referencedFlows(item.name)" :reference="toolReference(item.name)" />
               </details>
             </div>
           </div>
@@ -107,7 +108,7 @@ async function reload() {
         <div>
           <strong>{{ item.name }}</strong>
           <p class="tool-note">{{ item.vendor }} · {{ item.category }} · Risiko {{ riskLabels[item.risk] }}</p>
-          <NuxtLink v-for="flow in referencedFlows(item.id)" :key="flow.id" class="tool-link" :to="{ path: '/process-map', query: { process: flow.sourceProcessId, flow: flow.id } }">{{ flow.label }}</NuxtLink>
+          <FlowReferences :labels="flowLabels" :flows="referencedFlows(item.id)" :reference="toolReference(item.id)" />
         </div>
         <span class="state">{{ engineStatus(item.status) }}</span>
       </div>

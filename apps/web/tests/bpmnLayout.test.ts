@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { createRequire } from 'node:module'
+import { separate } from './fixtures/subprocess.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createBpmn, parseBpmn } from '../app/utils/bpmn'
 import { layoutBpmnXml } from '../app/utils/bpmnLayout'
@@ -60,6 +61,29 @@ function read(xml: string) {
 }
 
 describe('Automatisches BPMN-Layout', () => {
+  it('ordnet bei einem geöffneten Teilprozess nur die innere Zeichenfläche neu an', async () => {
+    const original = read(separate)
+    const arranged = read(await layoutBpmnXml(separate, 'Review'))
+    expect(arranged.bounds('Review')).toEqual(original.bounds('Review'))
+    expect(arranged.bounds('Connect1')).toEqual(original.bounds('Connect1'))
+    expect(arranged.bounds('Assist').x).not.toBe(original.bounds('Assist').x)
+    expect(arranged.bounds('Assist').x).toBeLessThan(arranged.bounds('Approve').x)
+    expect(arranged.bounds('Internal2').x).toBe(arranged.bounds('Assist').x + arranged.bounds('Assist').width)
+    expect(terminate).toHaveBeenCalledOnce()
+  })
+
+  it('verschiebt Nachrichten an Aufgaben in aufgeklappten Teilprozessen mit dem Absender', async () => {
+    const expanded = xml.replace('<task id="B" name="Prüfen"/>',
+      '<subProcess id="B" name="Prüfen"><sendTask id="Embedded"/></subProcess>')
+      .replace('sourceRef="B" targetRef="Other"', 'sourceRef="Embedded" targetRef="Other"')
+      .replace('</d:BPMNPlane>', '<d:BPMNShape id="Embedded_di" bpmnElement="Embedded">' +
+        '<dc:Bounds x="440" y="175" width="60" height="55"/></d:BPMNShape></d:BPMNPlane>')
+    const { bounds } = read(await layoutBpmnXml(expanded, 'Orders'))
+    expect(bounds('Embedded').x).toBe(bounds('B').x + 20)
+    expect(bounds('Message').x).toBe(bounds('Embedded').x + 30)
+    expect(bounds('Message').y).toBe(bounds('Embedded').y + 55)
+  })
+
   it('hält parallele Schritte auseinander, vergrößert Bahn und Pool und erhält Randereignisse', async () => {
     const arranged = await layoutBpmnXml(xml, 'Orders')
     const { bounds, doc } = read(arranged)

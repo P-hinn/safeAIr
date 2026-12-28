@@ -1,38 +1,56 @@
+import { z } from 'zod'
 import type {
-  AutomationPotential,
-  BpmnDocument,
-  BusinessProcess,
-  ExecutionMode,
-  LandscapeLayer,
-  ProcessStep,
-  RiskLevel,
-  WorkflowNodeType
+  BpmnDocument, BusinessProcess, ExecutionMode, ProcessStep, WorkflowNodeType
 } from '~/composables/useProcessMap'
-import { createBpmn } from './bpmn'
+import { conditionForLabel, createBpmn } from './bpmn'
+import { validXmlText } from './xmlText'
 
-export interface AiProcessDraft {
-  name: string
-  description: string
-  owner: string
-  domain: string
-  landscape_layer: LandscapeLayer
-  lanes: Array<{ id: string; name: string }>
-  activities: Array<{
-    id: string
-    name: string
-    description: string
-    bpmn_element_type: string
-    lane_id: string | null
-    execution_mode: ExecutionMode
-    automation_potential: AutomationPotential
-    risk: RiskLevel
-    human_approval: boolean
-    control: string
-  }>
-  flows: Array<{ id: string; source: string; target: string; label: string | null }>
-  assumptions: string[]
-  warnings: string[]
-}
+const id = z.string().regex(/^[A-Za-z_][A-Za-z0-9_.-]*$/)
+const text = z.string().refine(validXmlText)
+const name = text.refine(value => Boolean(value.trim()))
+
+// Auch eine formal erfolgreiche Antwort muss ein speicherbares BPMN-Dokument ergeben.
+export const processDraftSchema = z.object({
+  name, description: name, owner: text, domain: text,
+  landscape_layer: z.enum(['management', 'core', 'support']),
+  lanes: z.array(z.object({ id, name })).max(20),
+  activities: z.array(z.object({
+    id, name, description: text,
+    bpmn_element_type: z.enum([
+      'startEvent', 'endEvent', 'task', 'userTask', 'manualTask', 'serviceTask',
+      'scriptTask', 'businessRuleTask', 'sendTask', 'receiveTask', 'exclusiveGateway',
+      'inclusiveGateway', 'parallelGateway', 'subProcess', 'callActivity'
+    ]),
+    lane_id: id.nullable(),
+    execution_mode: z.enum(['manual', 'rule_automated', 'ai_assisted', 'ai_autonomous']),
+    automation_potential: z.enum(['none', 'partial', 'full']),
+    risk: z.enum(['low', 'medium', 'high']),
+    human_approval: z.boolean(), control: text
+  })).min(3).max(80),
+  flows: z.array(z.object({ id, source: id, target: id, label: text.nullable() })).min(2).max(160),
+  assumptions: z.array(text).max(20),
+  warnings: z.array(text).max(20)
+}).refine(({ activities, lanes, flows }) => {
+  const elements = [...activities, ...lanes, ...flows]
+  if (new Set(elements.map(item => item.id)).size !== elements.length) return false
+  const laneIds = new Set(lanes.map(lane => lane.id))
+  if (activities.some(node => node.lane_id !== null && !laneIds.has(node.lane_id))) return false
+  const ids = new Set(activities.map(node => node.id))
+  if (flows.some(flow => !ids.has(flow.source) || !ids.has(flow.target))) return false
+  // Von jedem Schritt muss es einen Weg zum Ende und vom Start dorthin geben.
+  function coversGraph(event: 'startEvent' | 'endEvent', from: 'source' | 'target', to: 'source' | 'target') {
+    const seen = new Set(activities.filter(node => node.bpmn_element_type === event).map(node => node.id))
+    if (flows.some(flow => seen.has(flow[to]))) return false
+    const edges = Map.groupBy(flows, flow => flow[from])
+    for (const node of seen) {
+      for (const edge of edges.get(node) ?? []) seen.add(edge[to])
+    }
+    return seen.size === ids.size
+  }
+  return coversGraph('startEvent', 'source', 'target') && coversGraph('endEvent', 'target', 'source')
+})
+
+export type AiProcessDraft = z.infer<typeof processDraftSchema>
 
 function slug(value: string) {
   const normalized = value.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '').toLowerCase()
@@ -85,7 +103,7 @@ export function materializeAiDraft(draft: AiProcessDraft): { process: BusinessPr
       source: flow.source,
       target: flow.target,
       label: flow.label || undefined,
-      condition: flow.label?.toLowerCase().includes('nein') ? 'no' : flow.label?.toLowerCase().includes('ja') ? 'yes' : 'always'
+      condition: conditionForLabel(flow.label)
     }))
   }
   const xml = createBpmn([process])

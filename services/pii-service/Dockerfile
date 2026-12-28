@@ -9,5 +9,9 @@ RUN pip install --no-cache-dir -r requirements.txt \
 
 COPY app ./app
 
+# Die großen temporären spaCy-Puffer zwischen Anfragen an das System
+# zurückgeben und die Anzahl getrennter glibc-Speicherbereiche begrenzen.
+ENV MALLOC_TRIM_THRESHOLD_=131072 MALLOC_ARENA_MAX=2
+
 EXPOSE 8001
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8001"]

@@ -13,6 +13,7 @@ import importlib.util
 import math
 import os
 from dataclasses import dataclass, field
+from numbers import Real
 
 from .scanners import ScanResult, heuristic_scan_output, heuristic_scan_prompt
 
@@ -45,11 +46,11 @@ class HeuristicEngine:
             detail="Regex-/Regel-Checks (Prompt Injection, Secrets). Kein ML, Default.",
         )
 
-    def scan_prompt(self, text: str) -> ScanResult:
-        return heuristic_scan_prompt(text)
+    def scan_prompt(self, text: str, *, all_matches: bool = False) -> ScanResult:
+        return heuristic_scan_prompt(text, all_matches=all_matches)
 
-    def scan_output(self, text: str) -> ScanResult:
-        return heuristic_scan_output(text)
+    def scan_output(self, text: str, *, all_matches: bool = False) -> ScanResult:
+        return heuristic_scan_output(text, all_matches=all_matches)
 
 
 class LlmGuardEngine:
@@ -83,9 +84,12 @@ class LlmGuardEngine:
 
 
 def _llm_guard_result(valid: dict, scores: dict) -> ScanResult:
-    if not valid or valid.keys() != scores.keys() or not all(isinstance(value, bool) for value in valid.values()):
+    if (not isinstance(valid, dict) or not valid or not isinstance(scores, dict)
+            or valid.keys() != scores.keys()
+            or not all(isinstance(key, str) and key.strip() and isinstance(value, bool) for key, value in valid.items())):
         raise ValueError("Unvollständige Bewertung von LLM Guard.")
-    if any(not math.isfinite(score) or score < -1 or score > 1 for score in scores.values()):
+    if any(not isinstance(score, Real) or isinstance(score, bool) or not math.isfinite(score)
+           or score < -1 or score > 1 for score in scores.values()):
         raise ValueError("Ungültige Bewertung von LLM Guard.")
     triggered = [
         {"category": "llm-guard", "rule": name, "score": round(scores[name], 3)}
@@ -133,16 +137,24 @@ class NemoGuardrailsEngine:
     def _config_path(self) -> str:
         return os.environ.get("NEMO_CONFIG_PATH", "")
 
+    def _has_config(self) -> bool:
+        # Bei einem fehlenden Bind-Mount kann im Container ein leeres Verzeichnis stehen.
+        try:
+            with os.scandir(self._config_path()) as entries:
+                return any(not entry.name.startswith(".") for entry in entries)
+        except OSError:
+            return False
+
     def info(self) -> EngineInfo:
         if not _installed("nemoguardrails"):
             status, detail = "not_installed", "In requirements.txt 'nemoguardrails' aktivieren."
-        elif not self._config_path() or not os.path.isdir(self._config_path()):
+        elif not self._has_config():
             status, detail = (
                 "not_configured",
                 "NEMO_CONFIG_PATH auf ein Rails-Config-Verzeichnis setzen (plus LLM-API-Key).",
             )
         else:
-            status, detail = "ready", "Colang-Rails aktiv."
+            status, detail = "ready", "Prompt-Prüfung mit NeMo. Die Auswertung erkennt nur englische Ablehnungsformeln."
         return EngineInfo(
             name=self.name,
             title="NVIDIA NeMo Guardrails",
@@ -157,7 +169,9 @@ class NemoGuardrailsEngine:
 
         rails = LLMRails(RailsConfig.from_path(self._config_path()))
         response = rails.generate(messages=[{"role": "user", "content": text}])
-        content = (response or {}).get("content", "")
+        content = response.get("content") if isinstance(response, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Keine verwertbare Antwort von NeMo.")
         blocked = "can't" in content.lower() or "cannot" in content.lower()
         return ScanResult(
             valid=not blocked,
@@ -196,7 +210,7 @@ class LakeraEngine:
     name = "lakera"
 
     def _api_key(self) -> str:
-        return os.environ.get("LAKERA_GUARD_API_KEY", "")
+        return os.environ.get("LAKERA_GUARD_API_KEY", "").strip()
 
     def info(self) -> EngineInfo:
         return EngineInfo(
@@ -220,7 +234,7 @@ class LakeraEngine:
         )
         response.raise_for_status()
         data = response.json()
-        flagged = data.get("flagged")
+        flagged = data.get("flagged") if isinstance(data, dict) else None
         if not isinstance(flagged, bool):
             raise ValueError("Ungültige Lakera-Antwort.")
         return ScanResult(
@@ -251,7 +265,7 @@ _ENGINES = {
     ]
 }
 
-DEFAULT_ENGINE = os.environ.get("GUARDRAILS_ENGINE", "heuristic").lower()
+DEFAULT_ENGINE = os.environ.get("GUARDRAILS_ENGINE", "heuristic").strip().lower()
 
 
 def list_engines() -> list[EngineInfo]:

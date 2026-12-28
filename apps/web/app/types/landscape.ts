@@ -1,19 +1,24 @@
-import type { Node } from '@xyflow/vue'
+import type { LabelBox } from '~/utils/landscapeRoutes'
+import type { Edge, Node } from '@xyflow/vue'
 import type { BusinessProcess, DataFlowControlStatus, LandscapeLayer } from '~/composables/useProcessMap'
+
+export type LandscapeEdge = Edge<{ path: string; badge?: LabelBox }>
+
+export interface DepartmentTarget { x: number; y: number; width: number; height: number; first: string }
 
 type Department = { name: string; count: number; color: string; initials: string }
 
 export type LandscapeNode =
   | Node<Department, 'department'>
-  | Node<Department, 'departmentLabel'>
+  | Node<Department & { layer: string; target: DepartmentTarget }, 'departmentLabel'>
   | Node<{ id: LandscapeLayer; name: string; hint: string; number: string }, 'landscapeLayer'>
   | Node<{
       process: BusinessProcess
-      automationRate: number
-      aiShare: number
+      automationRate: string
+      aiShare: string
       dataFlows: number
       externalFlows: number
-      openFlows: number
+      openFlows: number | null
       departments: string[]
       compact: boolean
     }, 'landscapeProcess'>

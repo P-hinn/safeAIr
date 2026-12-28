@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:d="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:custom="urn:vendor"
+  xmlns:safair="https://safair.local/schema/bpmn" targetNamespace="urn:example">
+  <bpmn:process id="Request" name="Kundenanfrage">
+    <bpmn:startEvent id="Start" />
+    <bpmn:subProcess id="Review" name="Antwort erstellen">
+      <bpmn:startEvent id="Begin" />
+      <bpmn:serviceTask id="Assist" name="Vorschlag erstellen" custom:assignee="Team Ost"
+          safair:executionMode="ai_assisted" safair:risk="high" safair:toolIds="gpt-4o">
+        <bpmn:documentation>Kundenwunsch zusammenfassen</bpmn:documentation>
+      </bpmn:serviceTask>
+      <bpmn:userTask id="Approve" name="Prüfen und freigeben" />
+      <bpmn:endEvent id="End" />
+      <bpmn:sequenceFlow id="Internal1" sourceRef="Begin" targetRef="Assist"/>
+      <bpmn:sequenceFlow id="Internal2" sourceRef="Assist" targetRef="Approve"/>
+      <bpmn:sequenceFlow id="Internal3" sourceRef="Approve" targetRef="End"/>
+    </bpmn:subProcess>
+    <bpmn:endEvent id="Complete"/>
+    <bpmn:sequenceFlow id="Connect1" sourceRef="Start" targetRef="Review"/>
+    <bpmn:sequenceFlow id="Connect2" sourceRef="Review" targetRef="Complete"/>
+  </bpmn:process>
+  <d:BPMNDiagram id="Overview">
+    <d:BPMNPlane id="Plane" bpmnElement="Request">
+      <d:BPMNShape id="StartShape" bpmnElement="Start"><dc:Bounds x="150" y="215" width="36" height="36" /></d:BPMNShape>
+      <d:BPMNShape id="ReviewShape" bpmnElement="Review" isExpanded="true"><dc:Bounds x="225" y="120" width="530" height="220" /></d:BPMNShape>
+      <d:BPMNShape id="EndShape" bpmnElement="Complete"><dc:Bounds x="795" y="215" width="36" height="36" /></d:BPMNShape>
+      <d:BPMNEdge id="Join1" bpmnElement="Connect1"><di:waypoint x="186" y="233"/><di:waypoint x="225" y="233"/></d:BPMNEdge>
+      <d:BPMNEdge id="Join2" bpmnElement="Connect2"><di:waypoint x="755" y="233"/><di:waypoint x="795" y="233"/></d:BPMNEdge>
+      <d:BPMNShape id="BeginShape" bpmnElement="Begin"><dc:Bounds x="265" y="215" width="36" height="36" /></d:BPMNShape>
+      <d:BPMNShape id="AssistShape" bpmnElement="Assist"><dc:Bounds x="335" y="194" width="120" height="80" /></d:BPMNShape>
+      <d:BPMNShape id="ApproveShape" bpmnElement="Approve"><dc:Bounds x="500" y="194" width="120" height="80" /></d:BPMNShape>
+      <d:BPMNShape id="FinalShape" bpmnElement="End"><dc:Bounds x="675" y="215" width="36" height="36" /></d:BPMNShape>
+      <d:BPMNEdge id="Join3" bpmnElement="Internal1"><di:waypoint x="301" y="233"/><di:waypoint x="335" y="233"/></d:BPMNEdge>
+      <d:BPMNEdge id="Join4" bpmnElement="Internal2"><di:waypoint x="455" y="233"/><di:waypoint x="500" y="233"/></d:BPMNEdge>
+      <d:BPMNEdge id="Join5" bpmnElement="Internal3"><di:waypoint x="620" y="233"/><di:waypoint x="675" y="233"/></d:BPMNEdge>
+    </d:BPMNPlane>
+  </d:BPMNDiagram>
+</bpmn:definitions>

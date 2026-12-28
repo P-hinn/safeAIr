@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<b:definitions xmlns:b="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" targetNamespace="urn:qa">
+ <b:process id="Request" name="Anfrage freigeben">
+    <b:startEvent id="Start"/>
+    <b:task id="Work" name="Inhalt klären"/>
+    <b:boundaryEvent id="Reminder" name="Frist" attachedToRef="Work" cancelActivity="false">
+      <b:timerEventDefinition id="Limit"><b:timeDuration xsi:type="b:tFormalExpression">PT30M</b:timeDuration></b:timerEventDefinition>
+    </b:boundaryEvent>
+    <b:task id="Follow" name="Erinnerung senden"/>
+    <b:endEvent id="End"/>
+    <b:sequenceFlow id="Begin" sourceRef="Start" targetRef="Work"/>
+    <b:sequenceFlow id="Success" sourceRef="Work" targetRef="End"/>
+    <b:sequenceFlow id="Escalate" sourceRef="Reminder" targetRef="Follow"/>
+ </b:process>
+</b:definitions>

@@ -1,8 +1,9 @@
 """Scrubadub – leichtgewichtige, regelbasierte PII-Entfernung (englisch)."""
 
 import importlib.util
+from functools import cached_property
 
-from .base import EngineInfo, PiiFinding, mask_by_findings
+from .base import EngineInfo, PiiFinding
 
 _INSTALLED = importlib.util.find_spec("scrubadub") is not None
 
@@ -22,13 +23,14 @@ class ScrubadubEngine:
             docs_url="https://github.com/LeapBeyond/scrubadub",
         )
 
+    @cached_property
     def _scrubber(self):
         import scrubadub
 
+        # Nur die Standarddetektoren wiederverwenden. Treffer bleiben pro Aufruf lokal.
         return scrubadub.Scrubber()
 
     def analyze(self, text: str, language: str) -> list[PiiFinding]:
-        scrubber = self._scrubber()
         return [
             PiiFinding(
                 entity_type=f.type.upper(),
@@ -37,9 +39,5 @@ class ScrubadubEngine:
                 score=1.0,
                 text=f.text,
             )
-            for f in scrubber.iter_filth(text)
+            for f in self._scrubber.iter_filth(text)
         ]
-
-    def anonymize(self, text: str, language: str) -> tuple[str, list[PiiFinding]]:
-        findings = self.analyze(text, language)
-        return mask_by_findings(text, findings), findings

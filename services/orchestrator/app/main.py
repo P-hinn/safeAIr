@@ -1,13 +1,17 @@
 """safAIr Orchestrator: Policies, LLM-Provider und die Safety-Pipeline (/v1/chat)."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
+from uuid import UUID
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from . import db, providers
-from .pipeline import run_pipeline
+from .pipeline import MAX_MESSAGE_CHARS, run_pipeline
 from .policies import ModelName, PolicyConfig, PolicyRequest, Provider
 from .process_generation import (
     InvalidDraftError,
@@ -32,13 +36,22 @@ MAX_AUDIO_BYTES = 20 * 1024 * 1024
 SUPPORTED_AUDIO_TYPES = {"audio/webm", "audio/mp4", "video/webm", "video/mp4"}
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_error(_request: Request, exc: RequestValidationError):
+    # FastAPI liefert sonst auch Eingaben und ggf. den gesamten Request im Fehler zurück.
+    issues = [{key: issue[key] for key in ("type", "loc", "msg")} for issue in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": issues})
+
+
 # Leerzeichen im Text erhalten (PII-Positionen), rein leere Nachrichten ablehnen.
-MessageText = Annotated[str, StringConstraints(min_length=1, max_length=100_000, pattern=r"\S")]
+MessageText = Annotated[str, StringConstraints(min_length=1, max_length=MAX_MESSAGE_CHARS, pattern=r"\S")]
 PolicyRevision = Annotated[int, Field(strict=True, ge=1, le=2**53 - 1)]
+WriteKey = Annotated[UUID | None, Header(alias="Idempotency-Key")]
 RevisionQuery = Annotated[int | None, Query(ge=1, le=2**53 - 1)]
 
 
 class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     role: Literal["user", "assistant"]
     content: MessageText
 
@@ -72,7 +85,7 @@ class ChatRequest(BaseModel):
     @field_validator("history")
     @classmethod
     def validate_history_length(cls, messages: list[ChatMessage]) -> list[ChatMessage]:
-        if sum(len(message.content) for message in messages) + 2 * (len(messages) - 1) > 100_000:
+        if sum(len(message.content) for message in messages) + 2 * (len(messages) - 1) > MAX_MESSAGE_CHARS:
             raise ValueError("Der Chatverlauf darf zusammen höchstens 100.000 Zeichen enthalten.")
         return messages
 
@@ -107,23 +120,56 @@ def health():
 
 
 @app.get("/v1/providers")
-async def get_providers():
-    return {"providers": await providers.provider_infos()}
+async def get_providers(request: Request):
+    # Die Liste gehört zur Serverkonfiguration. Mehrere geöffnete Seiten
+    # teilen nur den laufenden Abruf, nie ein bereits fertiges Ergebnis.
+    state = request.app.state
+    pending = getattr(state, "provider_request", None)
+    if pending is None or pending.done() or pending.get_loop() is not asyncio.get_running_loop():
+        state.provider_request = pending = asyncio.create_task(providers.provider_infos())
+
+        def clear(task):
+            if state.provider_request is task:
+                state.provider_request = None
+
+        pending.add_done_callback(clear)
+    return {"providers": await asyncio.shield(pending)}
 
 
 @app.get("/v1/policies")
-def get_policies():
-    return {"policies": db.list_policies()}
+def get_policies(view: Literal["full", "summary"] = "full"):
+    policies, invalid = [], []
+    for policy in db.list_policies():
+        # Auch Verweise dürfen eine defekte Konfiguration nicht als
+        # einsatzbereit ausweisen. Nur die benötigten Felder zurückgeben.
+        entry = {key: policy[key] for key in ("id", "name", "builtin", "revision")}
+        try:
+            config = PolicyConfig.model_validate(policy["config"])
+        except ValidationError:
+            invalid.append(entry)
+        else:
+            if view == "full":
+                entry["config"] = config.model_dump(mode="json")
+            policies.append(entry)
+    return JSONResponse({"policies": policies, "invalid_policies": invalid})
+
+
+@app.exception_handler(db.PolicyWriteConflict)
+async def write_conflict(_request: Request, _exc: db.PolicyWriteConflict):
+    return JSONResponse(status_code=409, content={"detail": {"error": {
+        "code": "policy_write_conflict",
+        "message": "Der erste Speicherversuch war erfolgreich. Der aktuelle Stand weicht ab oder die Policy wurde gelöscht. Bitte die Liste prüfen.",
+    }}})
 
 
 @app.post("/v1/policies", status_code=201)
-def create_policy(req: PolicyRequest):
-    return db.save_policy(req.name, req.config.model_dump())
+def create_policy(req: PolicyRequest, key: WriteKey = None):
+    return db.save_policy(req.name, req.config.model_dump(), key=key)
 
 
 @app.put("/v1/policies/{policy_id}")
-def update_policy(policy_id: str, req: PolicyRequest, revision: RevisionQuery = None):
-    updated = db.update_policy(policy_id, req.name, req.config.model_dump(), revision)
+def update_policy(policy_id: str, req: PolicyRequest, revision: RevisionQuery = None, key: WriteKey = None):
+    updated = db.update_policy(policy_id, req.name, req.config.model_dump(), revision, key=key)
     if updated is not None:
         return updated
     current = db.get_policy(policy_id)
@@ -204,8 +250,8 @@ async def generate_process(request: ProcessGenerationRequest):
 
 
 @app.post("/v1/audio/transcriptions")
-async def create_transcription(audio: UploadFile = File(...)):
-    content_type = (audio.content_type or "").split(";", 1)[0].lower()
+async def create_transcription(audio: Annotated[UploadFile, File()]):
+    content_type = (audio.content_type or "").split(";", 1)[0].strip().lower()
     if content_type not in SUPPORTED_AUDIO_TYPES:
         raise HTTPException(
             status_code=422,
@@ -216,9 +262,9 @@ async def create_transcription(audio: UploadFile = File(...)):
     if not content or len(content) > MAX_AUDIO_BYTES:
         raise HTTPException(
             status_code=422,
-            detail={"error": {"code": "invalid_audio_size", "message": "Die Audiodatei darf höchstens 20 MB groß sein."}},
+            detail={"error": {"code": "invalid_audio_size", "message": "Die Audiodatei darf höchstens 20 MiB groß sein."}},
         )
     try:
-        return await transcribe_audio(audio.filename or "sprachnotiz.webm", content, content_type)
+        return await transcribe_audio(content, content_type)
     except Exception as error:
         _process_error(error)

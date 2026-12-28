@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:d="http://www.omg.org/spec/BPMN/20100524/DI"
+  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+  xmlns:custom="urn:vendor" targetNamespace="urn:example">
+  <bpmn:process id="Review" name="Freigabe prüfen">
+    <bpmn:laneSet id="Lanes">
+      <bpmn:lane id="Input" name="Service"><bpmn:flowNodeRef>Request</bpmn:flowNodeRef></bpmn:lane>
+      <bpmn:lane id="Output" name="Service"><bpmn:flowNodeRef>Send</bpmn:flowNodeRef></bpmn:lane>
+    </bpmn:laneSet>
+    <bpmn:userTask id="Request" name="Antrag prüfen" custom:assignee="Vertrieb">
+      <bpmn:documentation id="Note" textFormat="text/markdown" custom:lang="de">Erste Zeile</bpmn:documentation>
+      <bpmn:documentation id="Translation" custom:lang="en">First line</bpmn:documentation>
+      <bpmn:extensionElements><custom:settings value="intern" /></bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:serviceTask id="Send" name="Bestätigung senden" />
+    <bpmn:sequenceFlow id="Transfer" sourceRef="Request" targetRef="Send" />
+  </bpmn:process>
+  <!-- Die fremde Ansicht enthält nur die letzte Aufgabe. -->
+  <d:BPMNDiagram id="Overview">
+    <d:BPMNPlane id="Plane" bpmnElement="Review">
+      <d:BPMNShape id="SendShape" bpmnElement="Send">
+        <dc:Bounds x="600" y="220" width="100" height="80" />
+      </d:BPMNShape>
+    </d:BPMNPlane>
+  </d:BPMNDiagram>
+</bpmn:definitions>

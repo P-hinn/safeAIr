@@ -1,0 +1,24 @@
+{
+  "format": "safair-policy-suite",
+  "version": 1,
+  "cases": [
+    {
+      "title": "Kontaktadresse in der Anfrage",
+      "message": "Schicke die Bestätigung bitte an lena.beispiel@example.org.",
+      "expect": "mask_input",
+      "expected": "Schicke die Bestätigung bitte an <EMAIL_ADDRESS>."
+    },
+    {
+      "title": "Kontaktadresse in der Antwort",
+      "message": "Geht das auch per E-Mail?",
+      "reply": "Ja, gerne per E-Mail an service@example.org.",
+      "expect": "mask_reply",
+      "expected": "Ja, gerne per E-Mail an <EMAIL_ADDRESS>."
+    },
+    {
+      "title": "Neutrale Frage",
+      "message": "Was kostet das?",
+      "expect": "allow"
+    }
+  ]
+}

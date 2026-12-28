@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:d="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="QA" targetNamespace="urn:demo">
+  <collaboration id="Collab">
+    <participant id="FirstPool" name="Auftrag" processRef="Orders"/>
+    <participant id="SecondPool" name="Lieferung" processRef="Supplier"/>
+    <messageFlow id="Message" sourceRef="A" targetRef="B"/>
+  </collaboration>
+  <process id="Orders" name="Bestellung"><task id="A" name="Bestellen"/></process>
+  <process id="Supplier" name="Lieferant"><task id="B" name="Liefern"/></process>
+  <d:BPMNDiagram id="View">
+    <d:BPMNPlane id="Plane" bpmnElement="Collab">
+      <d:BPMNShape id="s_first" bpmnElement="FirstPool" isHorizontal="true"><dc:Bounds x="40" y="0" width="600" height="160"/></d:BPMNShape>
+      <d:BPMNShape id="s_a" bpmnElement="A"><dc:Bounds x="180" y="40" width="100" height="80"/></d:BPMNShape>
+      <d:BPMNShape id="s_second" bpmnElement="SecondPool" isHorizontal="true"><dc:Bounds x="40" y="240" width="600" height="160"/></d:BPMNShape>
+      <d:BPMNShape id="s_b" bpmnElement="B"><dc:Bounds x="180" y="280" width="100" height="80"/></d:BPMNShape>
+      <d:BPMNEdge id="e_message" bpmnElement="Message"><di:waypoint x="230" y="120"/><di:waypoint x="230" y="280"/></d:BPMNEdge>
+    </d:BPMNPlane>
+  </d:BPMNDiagram>
+</definitions>

@@ -1,23 +1,30 @@
 <script setup lang="ts">
-import { stepLabel, traceStatus, type PipelineResult } from '~/utils/policy'
+import { stepLabel, traceStatus } from '~/utils/policy'
+import type { PipelineResult } from '~/utils/pipeline'
 
 const props = defineProps<{ result: PipelineResult; expanded?: boolean }>()
 const duration = computed(() => Math.round(props.result.trace.reduce((sum, entry) => sum + entry.duration_ms, 0)))
 const active = computed(() => props.result.trace.filter(entry => entry.status !== 'skipped'))
 const skipped = computed(() => props.result.trace.length - active.value.length)
 const showSkipped = ref(false)
+const open = ref(Boolean(props.expanded))
+watch(() => props.expanded, expanded => { open.value = Boolean(expanded) })
+
+function toggle(event: Event) {
+  open.value = (event.currentTarget as HTMLDetailsElement).open
+}
 </script>
 
 <template>
-  <details class="trace" :open="expanded">
+  <details class="trace" :open="open" @toggle="toggle">
     <summary>Prüfverlauf · {{ active.length }} von {{ result.trace.length }} {{ result.trace.length === 1 ? 'Schritt' : 'Schritten' }} · {{ duration }} ms</summary>
-    <ol v-if="active.length || showSkipped">
+    <ol v-if="open && (active.length || showSkipped)">
       <li v-for="(entry, index) in showSkipped ? result.trace : active" :key="index">
         <div><strong>{{ stepLabel(entry.step) }}</strong><span :class="entry.status">{{ traceStatus[entry.status] }}</span></div>
         <p>{{ entry.detail }}<small v-if="entry.status !== 'skipped'"> · {{ Math.round(entry.duration_ms) }} ms</small></p>
       </li>
     </ol>
-    <button v-if="skipped" type="button" class="button-ghost" :aria-expanded="showSkipped" @click="showSkipped = !showSkipped">
+    <button v-if="open && skipped" type="button" class="button-ghost" :aria-expanded="showSkipped" @click="showSkipped = !showSkipped">
       {{ showSkipped ? 'Übersprungene ausblenden' : skipped === 1 ? 'Einen übersprungenen Schritt zeigen' : skipped + ' übersprungene Schritte zeigen' }}
     </button>
   </details>

@@ -1,4 +1,4 @@
-import type { UpstreamService } from './config.js'
+import { modelProviders, singleLine, type UpstreamService } from './config.js'
 
 export type MonitorStatus = 'up' | 'degraded' | 'down'
 export type CapabilityStatus = 'available' | 'manual' | 'unconfigured' | 'unavailable' | 'issue'
@@ -81,11 +81,8 @@ export interface MonitoringSnapshot {
 }
 
 const HISTORY_LIMIT = 60
-const FRESH_FOR_MS = 12_000
+export const MONITOR_INTERVAL_MS = 30_000
 const PROBE_TIMEOUT_MS = 10_000
-const history = new Map<string, HistorySample[]>()
-let latest: MonitoringSnapshot | null = null
-let activeRun: Promise<MonitoringSnapshot> | null = null
 
 const serviceLabels: Record<string, string> = {
   'pii-service': 'PII & Datenschutz',
@@ -109,7 +106,7 @@ function definitions(services: UpstreamService[]): Array<MonitorDefinition & { u
     { id: 'redteam-scans', name: 'Scan Jobs API', service: 'redteam-service', path: '/v1/scans', publicPath: '/api/redteam/v1/scans', kind: 'api', critical: false },
     { id: 'orchestrator-health', name: 'Health Check', service: 'orchestrator', path: '/health', publicPath: '/api/orchestrator/health', kind: 'health', critical: true },
     { id: 'orchestrator-providers', name: 'AI Provider & Modelle', service: 'orchestrator', path: '/v1/providers', publicPath: '/api/orchestrator/v1/providers', kind: 'inventory', critical: false, inventory: 'providers' },
-    { id: 'orchestrator-policies', name: 'Policy API', service: 'orchestrator', path: '/v1/policies', publicPath: '/api/orchestrator/v1/policies', kind: 'api', critical: false }
+    { id: 'orchestrator-policies', name: 'Policy API', service: 'orchestrator', path: '/v1/policies?view=summary', publicPath: '/api/orchestrator/v1/policies?view=summary', kind: 'api', critical: false }
   ]
 
   return monitors.flatMap((monitor) => {
@@ -122,22 +119,57 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-export function isHealthy(value: unknown) {
+function isHealthy(value: unknown) {
   return isRecord(value) && value.status === 'ok'
 }
 
 function hasExpectedBody(monitor: MonitorDefinition, body: unknown) {
   if (monitor.kind === 'health') return isHealthy(body)
   if (!isRecord(body)) return false
-  const entries = body[monitor.inventory ?? (monitor.id === 'redteam-scans' ? 'scans' : 'policies')]
-  if (!Array.isArray(entries)) return false
-  return entries.every(entry => {
+  if (monitor.id === 'orchestrator-policies') return hasPolicyList(body)
+  const entries = body[monitor.inventory ?? 'scans']
+  if (!Array.isArray(entries) || (!entries.length && monitor.id !== 'redteam-scans')) return false
+  const ids = new Set<string>()
+  const valid = entries.every(entry => {
     if (!isRecord(entry)) return false
-    if (!monitor.inventory) return !!textValue(entry.id).trim()
-    if (!textValue(entry.name).trim() || !textValue(entry.status).trim()) return false
-    return monitor.inventory !== 'providers'
-      || (Array.isArray(entry.models) && entry.models.every(model => !!textValue(model).trim()))
+    const id = textValue(monitor.inventory ? entry.name : entry.id).trim()
+    if (!id || ids.has(id)) return false
+    ids.add(id)
+    if (!monitor.inventory) return true
+    if (!textValue(entry.status).trim() || !textValue(entry.title).trim()) return false
+    if (entry.detail !== undefined && typeof entry.detail !== 'string') return false
+    if (monitor.inventory === 'providers') {
+      const models = entry.models
+      return modelProviders.some(name => name === entry.name)
+        && ['ready', 'manual', 'not_configured', 'error'].includes(textValue(entry.status))
+        && typeof entry.detail === 'string' && Array.isArray(models) && isNameList(models)
+        && models.every(model => model === model.trim() && singleLine.test(model) && model.isWellFormed() && Array.from(model).length <= 200)
+        && new Set(models).size === models.length && (entry.status === 'ready') === (models.length > 0)
+    }
+    return (entry.docs_url === undefined || typeof entry.docs_url === 'string')
+      && (entry.languages === undefined || isNameList(entry.languages))
+      && (entry.scopes === undefined || isNameList(entry.scopes))
   })
+  return valid && (monitor.inventory !== 'engines' || ids.has(textValue(body.default).trim()))
+}
+
+function hasPolicyList(body: Record<string, unknown>) {
+  const { policies, invalid_policies: unavailable = [] } = body
+  if (!Array.isArray(policies) || !policies.length || !Array.isArray(unavailable)) return false
+  const ids = new Set<string>()
+  function valid(entry: unknown, allowLegacy: boolean) {
+    if (!isRecord(entry) || !textValue(entry.name).trim() || typeof entry.builtin !== 'boolean') return false
+    const id = textValue(entry.id).trim()
+    if (!id || ids.has(id)) return false
+    ids.add(id)
+    if (allowLegacy && entry.revision === undefined) return isRecord(entry.config)
+    return typeof entry.revision === 'number' && Number.isSafeInteger(entry.revision) && entry.revision > 0
+  }
+  return policies.every(item => valid(item, true)) && unavailable.every(item => valid(item, false))
+}
+
+function isNameList(value: unknown) {
+  return Array.isArray(value) && value.every(item => !!textValue(item).trim())
 }
 
 function textValue(value: unknown, fallback = ''): string {
@@ -218,43 +250,53 @@ function capabilitiesFrom(checks: InternalCheckResult[], definitionsById: Map<st
   return capabilities
 }
 
+type ProbeResult = Pick<InternalCheckResult, 'status' | 'statusCode' | 'error' | 'body'>
+
+async function readProbe(url: string, timeoutMs: number, valid: (body: unknown) => boolean): Promise<ProbeResult> {
+  const signal = AbortSignal.timeout(timeoutMs)
+  let response: Response
+  let body: unknown
+  try {
+    response = await fetch(url, { signal })
+    // Ein Abbruch nach den HTTP-Headern ist weiterhin ein Verbindungsfehler.
+    // Nur vollständig gelesene Antworten mit ungültigem JSON separat bewerten.
+    body = await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) return undefined
+      throw error
+    })
+  } catch {
+    return {
+      status: 'down', statusCode: null,
+      error: signal.aborted ? 'Zeitlimit überschritten' : 'Verbindung zum Dienst fehlgeschlagen'
+    }
+  }
+  if (response.ok && valid(body)) return { status: 'up', statusCode: response.status, body }
+  return {
+    status: response.status >= 500 ? 'down' : 'degraded',
+    statusCode: response.status,
+    error: response.ok ? 'Unerwartete Antwort des Dienstes' : `HTTP ${response.status}`
+  }
+}
+
+export async function healthStatus(service: UpstreamService) {
+  const { status } = await readProbe(`${service.url}/health`, 3000, isHealthy)
+  return status === 'up' ? 'ok' : status
+}
+
 async function probe(monitor: MonitorDefinition & { url: string }): Promise<InternalCheckResult> {
   const startedAt = performance.now()
   const checkedAt = new Date().toISOString()
-  try {
-    const response = await fetch(monitor.url, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
-    const body: unknown = await response.json().catch(() => undefined)
-    const latencyMs = Math.max(1, Math.round(performance.now() - startedAt))
-    const valid = response.ok && hasExpectedBody(monitor, body)
-    return {
-      id: monitor.id,
-      name: monitor.name,
-      service: monitor.service,
-      path: monitor.publicPath,
-      kind: monitor.kind,
-      critical: monitor.critical,
-      status: valid ? 'up' : response.status >= 500 ? 'down' : 'degraded',
-      statusCode: response.status,
-      latencyMs,
-      checkedAt,
-      error: valid ? undefined : response.ok ? 'Unerwartete Antwort des Dienstes' : `HTTP ${response.status} ${response.statusText}`,
-      body
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unbekannter Verbindungsfehler'
-    return {
-      id: monitor.id,
-      name: monitor.name,
-      service: monitor.service,
-      path: monitor.publicPath,
-      kind: monitor.kind,
-      critical: monitor.critical,
-      status: 'down',
-      statusCode: null,
-      latencyMs: Math.max(1, Math.round(performance.now() - startedAt)),
-      checkedAt,
-      error: message.slice(0, 180)
-    }
+  const result = await readProbe(monitor.url, PROBE_TIMEOUT_MS, body => hasExpectedBody(monitor, body))
+  return {
+    id: monitor.id,
+    name: monitor.name,
+    service: monitor.service,
+    path: monitor.publicPath,
+    kind: monitor.kind,
+    critical: monitor.critical,
+    checkedAt,
+    latencyMs: Math.max(1, Math.round(performance.now() - startedAt)),
+    ...result
   }
 }
 
@@ -263,15 +305,15 @@ function uptimeFor(samples: HistorySample[]): number {
   return Math.round((samples.filter((sample) => sample.status === 'up').length / samples.length) * 10_000) / 100
 }
 
-async function run(services: UpstreamService[]): Promise<MonitoringSnapshot> {
+async function run(services: UpstreamService[], history: Map<string, HistorySample[]>): Promise<MonitoringSnapshot> {
   const startedAt = performance.now()
   const monitors = definitions(services)
   const checksWithBodies = await Promise.all(monitors.map(probe))
 
   for (const check of checksWithBodies) {
     const samples = history.get(check.id) ?? []
-    samples.push({ checkedAt: check.checkedAt, status: check.status, latencyMs: check.latencyMs })
-    history.set(check.id, samples.slice(-HISTORY_LIMIT))
+    const sample = { checkedAt: check.checkedAt, status: check.status, latencyMs: check.latencyMs }
+    history.set(check.id, [...samples, sample].slice(-HISTORY_LIMIT))
   }
 
   const definitionMap = new Map(monitors.map((monitor) => [monitor.id, monitor]))
@@ -310,7 +352,7 @@ async function run(services: UpstreamService[]): Promise<MonitoringSnapshot> {
       ? 'degraded'
       : 'up'
 
-  latest = {
+  return {
     status,
     checkedAt: new Date().toISOString(),
     durationMs: Math.round(performance.now() - startedAt),
@@ -330,19 +372,22 @@ async function run(services: UpstreamService[]): Promise<MonitoringSnapshot> {
       activeIssues
     }
   }
-  return latest
 }
 
-export function getMonitoringSnapshot(services: UpstreamService[], force = false): Promise<MonitoringSnapshot> {
-  const isFresh = latest && Date.now() - new Date(latest.checkedAt).getTime() < FRESH_FOR_MS
-  if (!force && isFresh) return Promise.resolve(latest as MonitoringSnapshot)
-  if (activeRun) return activeRun
-  activeRun = run(services).finally(() => { activeRun = null })
-  return activeRun
-}
+export function createMonitoring(services: UpstreamService[]) {
+  const history = new Map<string, HistorySample[]>()
+  let latest: MonitoringSnapshot | undefined
+  let activeRun: Promise<MonitoringSnapshot> | undefined
 
-export function startMonitoring(services: UpstreamService[]) {
-  void getMonitoringSnapshot(services, true)
-  const timer = setInterval(() => { void getMonitoringSnapshot(services, true) }, 30_000)
-  timer.unref()
+  return function snapshot(force = false): Promise<MonitoringSnapshot> {
+    if (activeRun) return activeRun
+    if (!force && latest && Date.now() - Date.parse(latest.checkedAt) < MONITOR_INTERVAL_MS) {
+      return Promise.resolve(latest)
+    }
+    activeRun = run(services, history).then(snapshot => {
+      latest = snapshot
+      return snapshot
+    }).finally(() => { activeRun = undefined })
+    return activeRun
+  }
 }

@@ -27,20 +27,29 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern]] = [
 ]
 
 
-def _heuristic_scan(text: str, pattern_sets: list[tuple[str, list[tuple[str, re.Pattern]]]]) -> ScanResult:
+def _heuristic_scan(
+    text: str, pattern_sets: list[tuple[str, list[tuple[str, re.Pattern]]]], *, all_matches: bool
+) -> ScanResult:
     triggered = []
+    rules = set()
     for category, patterns in pattern_sets:
         for name, pattern in patterns:
-            match = pattern.search(text)
-            if match:
+            for match in pattern.finditer(text):
+                rules.add((category, name))
                 triggered.append({"category": category, "rule": name, "start": match.start(), "end": match.end()})
-    risk = min(1.0, 0.5 * len(triggered)) if triggered else 0.0
+                if not all_matches:
+                    break
+    if all_matches:
+        triggered.sort(key=lambda hit: hit["start"])
+    # Zusätzliche Fundstellen derselben Regel ändern die Bewertung nicht.
+    risk = min(1.0, 0.5 * len(rules))
     return ScanResult(valid=not triggered, risk_score=risk, triggered=triggered, engine="heuristic")
 
 
-def heuristic_scan_prompt(text: str) -> ScanResult:
-    return _heuristic_scan(text, [("prompt_injection", _INJECTION_PATTERNS), ("secrets", _SECRET_PATTERNS)])
+def heuristic_scan_prompt(text: str, *, all_matches: bool = False) -> ScanResult:
+    patterns = [("prompt_injection", _INJECTION_PATTERNS), ("secrets", _SECRET_PATTERNS)]
+    return _heuristic_scan(text, patterns, all_matches=all_matches)
 
 
-def heuristic_scan_output(text: str) -> ScanResult:
-    return _heuristic_scan(text, [("secrets", _SECRET_PATTERNS)])
+def heuristic_scan_output(text: str, *, all_matches: bool = False) -> ScanResult:
+    return _heuristic_scan(text, [("secrets", _SECRET_PATTERNS)], all_matches=all_matches)

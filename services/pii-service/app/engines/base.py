@@ -28,18 +28,11 @@ class PiiEngine(Protocol):
 
     def analyze(self, text: str, language: str) -> list[PiiFinding]: ...
 
-    def anonymize(self, text: str, language: str) -> tuple[str, list[PiiFinding]]: ...
 
-
-def mask_by_findings(text: str, findings: list[PiiFinding]) -> str:
-    """Ersetzt die Vereinigung überlappender Fundstellen im Originaltext."""
-    parts: list[str] = []
-    cursor = 0
-    for finding in sorted(findings, key=lambda item: (item.start, -item.end)):
-        if not 0 <= finding.start < finding.end <= len(text):
-            raise ValueError("Ungültige Fundstelle der PII-Engine.")
-        if finding.start >= cursor:
-            parts.extend((text[cursor:finding.start], f"<{finding.entity_type}>"))
-        cursor = max(cursor, finding.end)
-    parts.append(text[cursor:])
-    return "".join(parts)
+def cloud_finding(text: str, entity_type: str, start: int, end: int, score: float) -> PiiFinding:
+    """Vor dem Ausschneiden prüfen, damit z. B. negative Indizes nicht stillschweigend zählen."""
+    if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
+        raise ValueError("Ungültige Position der PII-Fundstelle.")
+    if type(score) not in (float, int) or not 0 <= score <= 1:
+        raise ValueError("Ungültige Bewertung der PII-Fundstelle.")
+    return PiiFinding(entity_type, start, end, round(score, 3), text[start:end])

@@ -2,8 +2,9 @@
 
 import importlib.util
 import os
+from collections.abc import Sequence
 
-from .base import EngineInfo, PiiFinding, mask_by_findings
+from .base import EngineInfo, PiiFinding, cloud_finding
 
 try:
     _INSTALLED = importlib.util.find_spec("google.cloud.dlp_v2") is not None
@@ -14,9 +15,8 @@ except ModuleNotFoundError:
 
 
 def _configured() -> bool:
-    return bool(os.environ.get("GCP_PROJECT_ID")) and bool(
-        os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-    )
+    path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
+    return bool(os.environ.get("GCP_PROJECT_ID", "").strip()) and os.path.isfile(path) and os.access(path, os.R_OK)
 
 
 class GcpDlpEngine:
@@ -28,7 +28,7 @@ class GcpDlpEngine:
         elif not _configured():
             status, detail = (
                 "not_configured",
-                "GCP_PROJECT_ID und GOOGLE_APPLICATION_CREDENTIALS in .env setzen.",
+                "GCP_PROJECT_ID setzen und die Datei unter GOOGLE_APPLICATION_CREDENTIALS lesbar einbinden.",
             )
         else:
             status, detail = "ready", "Cloud-API, sehr breite Infotype-Abdeckung."
@@ -48,7 +48,7 @@ class GcpDlpEngine:
 
     def analyze(self, text: str, language: str) -> list[PiiFinding]:
         client = self._client()
-        parent = f"projects/{os.environ['GCP_PROJECT_ID']}"
+        parent = f"projects/{os.environ['GCP_PROJECT_ID'].strip()}"
         response = client.inspect_content(
             request={
                 "parent": parent,
@@ -56,27 +56,17 @@ class GcpDlpEngine:
                 "item": {"value": text},
             }
         )
-        if response.result.findings_truncated:
+        items = response.result.findings
+        if (response.result.findings_truncated is not False
+                or not isinstance(items, Sequence) or isinstance(items, (str, bytes, bytearray))):
             raise ValueError("Die PII-Analyse war unvollständig.")
         findings = []
-        for f in response.result.findings:
+        for f in items:
             # DLP liefert Unicode-Codepoints, genau wie Python-Strings.
             # Eine Suche nach dem Fundtext würde immer das erste Vorkommen ersetzen.
             location = f.location.codepoint_range
-            start, end = int(location.start), int(location.end)
-            if not 0 <= start < end <= len(text):
-                raise ValueError("Ungültige Position in der DLP-Antwort.")
-            findings.append(
-                PiiFinding(
-                    entity_type=f.info_type.name,
-                    start=start,
-                    end=end,
-                    score=round({0: 0.0, 1: 0.2, 2: 0.4, 3: 0.6, 4: 0.8, 5: 1.0}.get(int(f.likelihood), 0.5), 3),
-                    text=text[start:end],
-                )
-            )
+            # Das SDK gibt die sechs Stufen als IntEnum zurück.
+            if isinstance(f.likelihood, bool) or not isinstance(f.likelihood, int) or not 0 <= f.likelihood <= 5:
+                raise ValueError("Ungültige Bewertung in der DLP-Antwort.")
+            findings.append(cloud_finding(text, f.info_type.name, location.start, location.end, f.likelihood / 5))
         return findings
-
-    def anonymize(self, text: str, language: str) -> tuple[str, list[PiiFinding]]:
-        findings = self.analyze(text, language)
-        return mask_by_findings(text, findings), findings

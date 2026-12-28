@@ -81,11 +81,11 @@ def create_scan(req: ScanRequest):
     try:
         job = start_job(req.preset, req.model, req.probe)
     except ValueError as e:
-        raise HTTPException(status_code=422, detail={"error": {"code": "invalid_preset", "message": str(e)}})
+        raise HTTPException(status_code=422, detail={"error": {"code": "invalid_preset", "message": str(e)}}) from e
     except ScanLimitError as e:
-        raise HTTPException(status_code=429, detail={"error": {"code": "too_many_scans", "message": str(e)}})
+        raise HTTPException(status_code=429, detail={"error": {"code": "too_many_scans", "message": str(e)}}) from e
     except RuntimeError as e:
-        raise HTTPException(status_code=409, detail={"error": {"code": "tool_unavailable", "message": str(e)}})
+        raise HTTPException(status_code=409, detail={"error": {"code": "tool_unavailable", "message": str(e)}}) from e
     return _job_view(job)
 
 

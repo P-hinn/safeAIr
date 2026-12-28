@@ -1,7 +1,57 @@
+import { modelProviders, singleLine } from './config.js'
+
 const jsonObject = {
   type: 'object',
   additionalProperties: true
 } as const
+
+const draftId = { type: 'string', pattern: '^[A-Za-z_][A-Za-z0-9_.-]*$' } as const
+const count = { type: 'integer', minimum: 0 } as const
+const percentage = { type: 'number', minimum: 0, maximum: 100 } as const
+const monitorStatus = { type: 'string', enum: ['up', 'degraded', 'down'] } as const
+const messageText = { type: 'string', minLength: 1, maxLength: 100000, pattern: '\\S' } as const
+const modelProvider = { type: 'string', enum: modelProviders } as const
+const policyField = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength, pattern: singleLine.source } as const)
+const engineName = policyField(80)
+const modelName = policyField(200)
+const findingFields = {
+  entity_type: { type: 'string', pattern: '\\S', example: 'EMAIL_ADDRESS' },
+  start: count, end: { type: 'integer', minimum: 1 },
+  score: { type: 'number', minimum: 0, maximum: 1 }
+} as const
+const checkSteps = [
+  'pii_history', 'guardrails_history', 'moderation_history',
+  'pii_prompt', 'guardrails_prompt', 'moderation_prompt',
+  'guardrails_output', 'moderation_output', 'pii_output'
+] as const
+const policyFields = {
+  id: { type: 'string', minLength: 1 }, name: { type: 'string', minLength: 1 },
+  builtin: { type: 'boolean' }, revision: { type: 'integer', minimum: 1 }
+} as const
+
+const policyInventory = (item: 'Policy' | 'PolicyIdentity') => ({
+  type: 'object',
+  required: ['policies', 'invalid_policies'],
+  properties: {
+    policies: { type: 'array', items: { $ref: '#/components/schemas/' + item } },
+    invalid_policies: {
+      type: 'array',
+      description: 'Diese Einträge sind für Chat und Vorschau gesperrt. Eigene Policies lassen sich mit der angegebenen Revision neu konfigurieren.',
+      items: { $ref: '#/components/schemas/PolicyIdentity' }
+    }
+  }
+} as const)
+
+const checkProperties = {
+  enabled: { type: 'boolean' }, action: { type: 'string', enum: ['warn', 'block'], default: 'warn' }
+} as const
+
+const apiError = (description: string) => ({
+  description,
+  content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } }
+} as const)
+const providerError = apiError('Der Modellanbieter ist nicht erreichbar oder lieferte eine ungültige Antwort.')
+const engineError = apiError('Der Prüfdienst konnte den Text nicht verarbeiten oder lieferte eine ungültige Antwort.')
 
 const errorResponses = {
   401: {
@@ -13,14 +63,9 @@ const errorResponses = {
       }
     }
   },
-  422: {
-    description: 'Der Request ist fachlich oder syntaktisch ungültig.',
-    content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } }
-  },
-  503: {
-    description: 'Der Dienst oder der zentrale Zugriffsschutz ist nicht konfiguriert.',
-    content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } }
-  }
+  422: apiError('Die Anfrage ist fachlich oder syntaktisch ungültig.'),
+  503: apiError('Der Dienst ist nicht erreichbar oder der zentrale Zugriffsschutz ist nicht konfiguriert.'),
+  504: apiError('Der Dienst hat nicht rechtzeitig geantwortet.')
 } as const
 
 const serviceHealthOperation = (summary: string) => ({
@@ -44,10 +89,10 @@ export const openApiDocument = {
       'Zentrale API für AI Governance, Datenschutz, Guardrails, Moderation und Red Teaming.',
       '',
       '### Authentifizierung',
-      'Die API nutzt dieselbe signierte `safair_session`-Cookie-Session wie das Web-Interface. Melde dich zuerst in safAIr an; Requests aus dieser Dokumentation senden das Cookie automatisch mit.',
+      'Die API nutzt dieselbe signierte `safair_session`-Cookie-Session wie das Web-Interface. Nach der Anmeldung in safAIr verwendet diese Dokumentation das Cookie automatisch.',
       '',
       '### Fehlerformat',
-      'Validierungs- und Servicefehler werden als JSON mit einem stabilen Fehlercode ausgeliefert. Proxied FastAPI-Validierungsfehler können zusätzlich ein `detail`-Feld enthalten.'
+      'Bei Fehlern enthalten die Antworten der Fachdienste `detail.error.code` und `detail.error.message` oder eine Liste von Validierungsfehlern in `detail`. Das Gateway verwendet `error` und optional `message`.'
     ].join('\n')
   },
   externalDocs: {
@@ -158,7 +203,8 @@ export const openApiDocument = {
             description: 'Gefundene Entitäten mit Position und Konfidenz.',
             content: { 'application/json': { schema: { $ref: '#/components/schemas/PiiAnalysis' } } }
           },
-          409: { description: 'Die gewählte Engine ist nicht einsatzbereit.' },
+          409: apiError('Die gewählte Engine ist nicht einsatzbereit.'),
+          502: engineError,
           ...errorResponses
         }
       }
@@ -181,7 +227,8 @@ export const openApiDocument = {
             description: 'Anonymisierter Text und erkannte Entitäten.',
             content: { 'application/json': { schema: { $ref: '#/components/schemas/PiiAnonymization' } } }
           },
-          409: { description: 'Die gewählte Engine ist nicht einsatzbereit.' },
+          409: apiError('Die gewählte Engine ist nicht einsatzbereit.'),
+          502: engineError,
           ...errorResponses
         }
       }
@@ -214,8 +261,13 @@ export const openApiDocument = {
           }
         },
         responses: {
-          200: { description: 'Guardrail-Entscheidung der gewählten Engine.', content: { 'application/json': { schema: jsonObject } } },
-          409: { description: 'Die gewählte Engine ist nicht einsatzbereit.' },
+          200: {
+            description: 'Guardrail-Entscheidung der gewählten Engine.',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/GuardrailResult' } } }
+          },
+          501: apiError('Die gewählte Prüfung ist in dieser Installation nicht verfügbar.'),
+          409: apiError('Die gewählte Engine ist nicht einsatzbereit.'),
+          502: engineError,
           ...errorResponses
         }
       }
@@ -234,8 +286,13 @@ export const openApiDocument = {
           }
         },
         responses: {
-          200: { description: 'Guardrail-Entscheidung der gewählten Engine.', content: { 'application/json': { schema: jsonObject } } },
-          409: { description: 'Die gewählte Engine ist nicht einsatzbereit.' },
+          200: {
+            description: 'Guardrail-Entscheidung der gewählten Engine.',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/GuardrailResult' } } }
+          },
+          501: apiError('Die gewählte Prüfung ist in dieser Installation nicht verfügbar.'),
+          409: apiError('Die gewählte Engine ist nicht einsatzbereit.'),
+          502: engineError,
           ...errorResponses
         }
       }
@@ -266,7 +323,8 @@ export const openApiDocument = {
         },
         responses: {
           200: { description: 'Safety-Klassifikation und erkannte Kategorien.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ModerationResult' } } } },
-          409: { description: 'Moderations-Backend ist nicht konfiguriert.' },
+          409: apiError('Moderations-Backend ist nicht konfiguriert.'),
+          502: engineError,
           ...errorResponses
         }
       }
@@ -316,10 +374,10 @@ export const openApiDocument = {
         },
         responses: {
           201: { description: 'Scan wurde gestartet.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ScanJob' } } } },
-          409: { description: 'Tool ist nicht installiert.' },
-          429: { description: 'Maximale Anzahl paralleler Scans erreicht.' },
+          409: apiError('Tool ist nicht installiert.'),
+          429: apiError('Maximale Anzahl paralleler Scans erreicht.'),
           ...errorResponses,
-          422: { description: 'Unbekanntes Preset oder ungültige Parameter.' }
+          422: apiError('Unbekanntes Preset oder ungültige Parameter.')
         }
       }
     },
@@ -330,7 +388,7 @@ export const openApiDocument = {
         parameters: [{ name: 'jobId', in: 'path', required: true, description: 'Vom Start-Request gelieferte Job-ID.', schema: { type: 'string' } }],
         responses: {
           200: { description: 'Jobstatus inklusive der letzten Logzeilen.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ScanJob' } } } },
-          404: { description: 'Job-ID ist unbekannt.' },
+          404: apiError('Job-ID ist unbekannt.'),
           ...errorResponses
         }
       }
@@ -341,7 +399,10 @@ export const openApiDocument = {
         tags: ['Orchestrator'],
         summary: 'AI Provider und Modelle auflisten',
         responses: {
-          200: { description: 'Konfigurierte Provider, Modelle und Verfügbarkeit.', content: { 'application/json': { schema: { type: 'object', required: ['providers'], properties: { providers: { type: 'array', items: jsonObject } } } } } },
+          200: {
+            description: 'Konfigurierte Provider, Modelle und Verfügbarkeit.',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/ProviderInventory' } } }
+          },
           ...errorResponses
         }
       }
@@ -350,16 +411,28 @@ export const openApiDocument = {
       get: {
         tags: ['Orchestrator'],
         summary: 'Policies auflisten',
+        parameters: [{
+          name: 'view', in: 'query',
+          description: 'Mit summary nur ID, Name, Herkunft und Revision abrufen. Auch dann werden alle Konfigurationen geprüft.',
+          schema: { type: 'string', enum: ['full', 'summary'], default: 'full' }
+        }],
         responses: {
-          200: { description: 'Eingebaute und individuell konfigurierte Policies.', content: { 'application/json': { schema: { type: 'object', required: ['policies'], properties: { policies: { type: 'array', items: { $ref: '#/components/schemas/Policy' } } } } } } },
+          200: {
+            description: 'Ausführbare Policies und separat aufgeführte ungültige Einträge.',
+            content: { 'application/json': { schema: { anyOf: [
+              { $ref: '#/components/schemas/PolicyInventory' }, { $ref: '#/components/schemas/PolicySummaryInventory' }
+            ] } } }
+          },
           ...errorResponses
         }
       },
       post: {
         tags: ['Orchestrator'],
         summary: 'Policy anlegen',
+        parameters: [{ $ref: '#/components/parameters/PolicyWriteKey' }],
         requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/PolicyRequest' }, example: { name: 'Customer Service', config: { language: 'de', fail_closed: true, pii_prompt: { enabled: true, mode: 'anonymize', engine: 'presidio' }, guardrails_prompt: { enabled: true, action: 'block', engine: 'heuristic' } } } } } },
         responses: {
+          409: apiError('Die Kennung wurde bereits mit einem anderen Stand verwendet.'),
           201: { description: 'Gespeicherte Policy.', content: { 'application/json': { schema: { $ref: '#/components/schemas/Policy' } } } },
           ...errorResponses
         }
@@ -369,12 +442,15 @@ export const openApiDocument = {
       put: {
         tags: ['Orchestrator'],
         summary: 'Policy aktualisieren',
-        parameters: [{ $ref: '#/components/parameters/PolicyId' }, { $ref: '#/components/parameters/PolicyRevision' }],
+        parameters: [
+          { $ref: '#/components/parameters/PolicyId' }, { $ref: '#/components/parameters/PolicyRevision' },
+          { $ref: '#/components/parameters/PolicyWriteKey' }
+        ],
         requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/PolicyRequest' } } } },
         responses: {
           200: { description: 'Aktualisierte Policy.', content: { 'application/json': { schema: { $ref: '#/components/schemas/Policy' } } } },
-          404: { description: 'Policy ist unbekannt.' },
-          409: { description: 'Geschützte Vorlage oder zwischenzeitlich geänderte Policy.' },
+          404: apiError('Policy ist unbekannt.'),
+          409: apiError('Geschützte Vorlage, geänderte Policy oder bereits verwendete Kennung mit anderem Stand.'),
           ...errorResponses
         }
       },
@@ -384,7 +460,7 @@ export const openApiDocument = {
         parameters: [{ $ref: '#/components/parameters/PolicyId' }, { $ref: '#/components/parameters/PolicyRevision' }],
         responses: {
           200: { description: 'Bestätigung der gelöschten Policy.', content: { 'application/json': { schema: { type: 'object', required: ['deleted'], properties: { deleted: { type: 'string' } } } } } },
-          409: { description: 'Policy fehlt, ist geschützt oder wurde inzwischen geändert.' },
+          409: apiError('Policy fehlt, ist geschützt oder wurde inzwischen geändert.'),
           ...errorResponses
         }
       }
@@ -405,8 +481,8 @@ export const openApiDocument = {
         },
         responses: {
           200: { description: 'Ergebnis mit Prüfprotokoll.', content: { 'application/json': { schema: { $ref: '#/components/schemas/PipelineResult' } } } },
-          404: { description: 'Die angegebene Policy ist unbekannt.' },
-          409: { description: 'Die gespeicherte Policy ist ungültig oder wurde inzwischen geändert.' },
+          404: apiError('Die angegebene Policy ist unbekannt.'),
+          409: apiError('Die gespeicherte Policy ist ungültig oder wurde inzwischen geändert.'),
           ...errorResponses
         }
       }
@@ -427,8 +503,8 @@ export const openApiDocument = {
         },
         responses: {
           200: { description: 'Antwort und Ergebnisse der Safety-Pipeline.', content: { 'application/json': { schema: { $ref: '#/components/schemas/PipelineResult' } } } },
-          404: { description: 'Die angegebene Policy ist unbekannt.' },
-          409: { description: 'Die gespeicherte Policy ist ungültig oder wurde inzwischen geändert.' },
+          404: apiError('Die angegebene Policy ist unbekannt.'),
+          409: apiError('Die gespeicherte Policy ist ungültig oder wurde inzwischen geändert.'),
           ...errorResponses
         }
       }
@@ -437,13 +513,14 @@ export const openApiDocument = {
       post: {
         tags: ['Orchestrator'],
         summary: 'BPMN-Prozessentwurf aus Beschreibung erzeugen',
-        description: 'Erzeugt mit OpenAI Structured Outputs einen validierten, noch nicht gespeicherten BPMN-Entwurf. Der Graph wird auf IDs, Referenzen, Start, Ende und Erreichbarkeit geprüft; ein reparierbarer Fehler wird einmal korrigiert.',
+        description: 'Erzeugt mit OpenAI Structured Outputs einen validierten, noch nicht gespeicherten BPMN-Entwurf. Der Graph wird auf IDs, Referenzen, Start, Ende und Erreichbarkeit geprüft. Bei ungültiger Verknüpfung wird eine Korrektur angefordert.',
         requestBody: {
           required: true,
           content: { 'application/json': { schema: { $ref: '#/components/schemas/ProcessGenerationRequest' } } }
         },
         responses: {
           200: { description: 'Validierter Prozessentwurf mit Aktivitäten, Flows, Lanes, Annahmen und Warnungen.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ProcessDraft' } } } },
+          502: providerError,
           ...errorResponses
         }
       }
@@ -452,13 +529,14 @@ export const openApiDocument = {
       post: {
         tags: ['Orchestrator'],
         summary: 'Sprachnotiz transkribieren',
-        description: 'Akzeptiert WebM oder MP4 bis 20 MB. Audio wird nach der Transkription nicht in safAIr gespeichert.',
+        description: 'Akzeptiert WebM oder MP4 bis 20 MiB. safAIr sendet die Aufnahme unter einem neutralen Dateinamen an OpenAI und speichert sie nach der Transkription nicht.',
         requestBody: {
           required: true,
           content: { 'multipart/form-data': { schema: { type: 'object', required: ['audio'], properties: { audio: { type: 'string', format: 'binary' } } } } }
         },
         responses: {
           200: { description: 'Editierbares Transkript.', content: { 'application/json': { schema: { type: 'object', required: ['text', 'model'], properties: { text: { type: 'string' }, model: { type: 'string' } } } } } },
+          502: providerError,
           ...errorResponses
         }
       }
@@ -480,6 +558,12 @@ export const openApiDocument = {
         required: true,
         description: 'Stabile ID der Policy.',
         schema: { type: 'string' }
+      },
+      PolicyWriteKey: {
+        name: 'Idempotency-Key',
+        in: 'header',
+        description: 'Optionale UUID je Speichervorgang. Eine identische Wiederholung liefert bis zu sieben Tage denselben Stand, solange die Policy unverändert ist. Andernfalls gilt HTTP 409.',
+        schema: { type: 'string', pattern: '^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})$' }
       },
       PolicyRevision: {
         name: 'revision',
@@ -539,31 +623,31 @@ export const openApiDocument = {
         }
       },
       PiiRequest: {
-        type: 'object',
+        type: 'object', additionalProperties: false,
         required: ['text'],
         properties: {
-          text: { type: 'string', minLength: 1, maxLength: 100000 },
-          language: { type: 'string', default: 'en', enum: ['en', 'de', 'es'] },
+          text: messageText,
+          language: { type: 'string', minLength: 1, default: 'en', description: 'Sprachcode gemäß /api/pii/v1/engines.' },
           engine: { type: 'string', default: 'presidio', example: 'presidio' }
         }
       },
       PiiFinding: {
         type: 'object',
         required: ['entity_type', 'start', 'end', 'score', 'text'],
-        properties: {
-          entity_type: { type: 'string', example: 'EMAIL_ADDRESS' },
-          start: { type: 'integer', minimum: 0 },
-          end: { type: 'integer', minimum: 0 },
-          score: { type: 'number', minimum: 0, maximum: 1 },
-          text: { type: 'string' }
-        }
+        properties: { ...findingFields, text: { type: 'string', minLength: 1 } }
+      },
+      TraceFinding: {
+        type: 'object', additionalProperties: false,
+        description: 'Unicode-Positionen im geprüften Text. Im Prüfverlauf bleibt der Treffertext ausgespart.',
+        required: ['entity_type', 'start', 'end', 'score'],
+        properties: findingFields
       },
       PiiAnalysis: {
         type: 'object',
         required: ['engine', 'language', 'findings', 'span_count'],
         properties: {
-          engine: { type: 'string' },
-          language: { type: 'string' },
+          engine: { type: 'string', pattern: '\\S' },
+          language: { type: 'string', pattern: '\\S' },
           span_count: { type: 'integer', minimum: 0, description: 'Anzahl der Textstellen. Überlappende Erkennungen zählen einmal.' },
           findings: { type: 'array', items: { $ref: '#/components/schemas/PiiFinding' } }
         }
@@ -571,32 +655,70 @@ export const openApiDocument = {
       PiiAnonymization: {
         allOf: [
           { $ref: '#/components/schemas/PiiAnalysis' },
-          { type: 'object', required: ['anonymized_text'], properties: { anonymized_text: { type: 'string' } } }
+          { type: 'object', required: ['anonymized_text'], properties: {
+            anonymized_text: {
+              type: 'string', minLength: 1,
+              description: 'Ein Platzhalter <entity_type> je Textstelle. Alle Zeichen außerhalb der Fundstellen bleiben erhalten.'
+            }
+          } }
         ]
       },
       GuardrailRequest: {
-        type: 'object',
+        type: 'object', additionalProperties: false,
         required: ['text'],
         properties: {
-          text: { type: 'string', minLength: 1, maxLength: 100000 },
-          engine: { type: 'string', default: 'heuristic' }
+          text: messageText,
+          engine: { type: 'string', default: 'heuristic' },
+          all_matches: {
+            type: 'boolean', default: false,
+            description: 'Nur für heuristic. Liefert je Regel alle Fundstellen in Textreihenfolge. Der Risikowert bleibt gleich.'
+          }
+        },
+        not: {
+          required: ['engine', 'all_matches'],
+          properties: { engine: { not: { enum: ['heuristic'] } }, all_matches: { enum: [true] } }
+        }
+      },
+      GuardrailResult: {
+        type: 'object', required: ['valid', 'engine', 'risk_score', 'triggered'],
+        not: { properties: { valid: { enum: [true] }, triggered: { minItems: 1 } } },
+        properties: {
+          valid: { type: 'boolean' }, engine: { type: 'string', pattern: '\\S' },
+          risk_score: { type: 'number', minimum: 0, maximum: 1 },
+          triggered: {
+            type: 'array',
+            items: {
+              type: 'object', required: ['category', 'rule'],
+              description: 'Eine markierte Textstelle hat beide Positionen. Regeln für den Gesamttext haben keine Position.',
+              not: { oneOf: [{ required: ['start'] }, { required: ['end'] }] },
+              properties: {
+                category: { type: 'string', pattern: '\\S' }, rule: { type: 'string', pattern: '\\S' },
+                start: count, end: { type: 'integer', minimum: 1 },
+                score: { type: 'number', minimum: -1, maximum: 1 }
+              }
+            }
+          }
         }
       },
       ModerationRequest: {
-        type: 'object',
+        type: 'object', additionalProperties: false,
         required: ['text'],
         properties: {
-          text: { type: 'string', minLength: 1, maxLength: 100000 },
+          text: messageText,
           role: { type: 'string', enum: ['user', 'assistant'], default: 'user' }
         }
       },
       ModerationResult: {
         type: 'object',
         required: ['safe', 'categories', 'model', 'raw'],
+        not: { properties: { safe: { enum: [true] }, categories: { minItems: 1 } } },
         properties: {
           safe: { type: 'boolean' },
-          categories: { type: 'array', items: { type: 'object', required: ['code', 'label'], properties: { code: { type: 'string' }, label: { type: 'string' } } } },
-          model: { type: 'string' },
+          categories: { type: 'array', items: {
+            type: 'object', required: ['code', 'label'],
+            properties: { code: { type: 'string', pattern: '\\S' }, label: { type: 'string', pattern: '\\S' } }
+          } },
+          model: { type: 'string', pattern: '\\S' },
           raw: { type: 'string' }
         }
       },
@@ -638,6 +760,25 @@ export const openApiDocument = {
           log_tail: { type: 'string' }
         }
       },
+      ProviderInventory: {
+        type: 'object', required: ['providers'],
+        properties: {
+          providers: {
+            type: 'array', minItems: 1,
+            items: {
+              type: 'object', required: ['name', 'title', 'detail', 'status', 'models'],
+              properties: {
+                name: modelProvider, title: { type: 'string', minLength: 1 }, detail: { type: 'string' },
+                status: { type: 'string', enum: ['ready', 'manual', 'not_configured', 'error'] },
+                models: {
+                  type: 'array', uniqueItems: true, items: modelName,
+                  description: 'Bei ready gibt es mindestens ein Modell. Für manual die Modell-ID direkt eintragen.'
+                }
+              }
+            }
+          }
+        }
+      },
       PolicyConfig: {
         type: 'object',
         minProperties: 1,
@@ -646,10 +787,10 @@ export const openApiDocument = {
           fail_closed: { type: 'boolean', default: false },
           language: { type: 'string', enum: ['de', 'en', 'es'], default: 'de' },
           llm: {
-            type: 'object',
+            type: 'object', additionalProperties: false,
             properties: {
-              provider: { type: 'string', enum: ['ollama', 'openai', 'anthropic'] },
-              model: { type: 'string', minLength: 1, maxLength: 200 }
+              provider: modelProvider,
+              model: modelName
             }
           },
           pii_prompt: { $ref: '#/components/schemas/PiiCheck' },
@@ -661,39 +802,36 @@ export const openApiDocument = {
         }
       },
       PiiCheck: {
-        type: 'object', required: ['enabled'],
+        type: 'object', additionalProperties: false, required: ['enabled'],
         properties: {
-          enabled: { type: 'boolean' }, engine: { type: 'string', default: 'presidio' },
+          enabled: { type: 'boolean' }, engine: { ...engineName, default: 'presidio' },
           mode: { type: 'string', enum: ['anonymize', 'block'] }
         }
       },
       ModerationCheck: {
-        type: 'object', required: ['enabled'],
-        properties: { enabled: { type: 'boolean' }, action: { type: 'string', enum: ['warn', 'block'] } }
+        type: 'object', additionalProperties: false, required: ['enabled'], properties: checkProperties
       },
       GuardrailCheck: {
-        allOf: [
-          { $ref: '#/components/schemas/ModerationCheck' },
-          { type: 'object', properties: { engine: { type: 'string', default: 'heuristic' } } }
-        ]
+        type: 'object', additionalProperties: false, required: ['enabled'],
+        properties: { ...checkProperties, engine: { ...engineName, default: 'heuristic' } }
       },
       PolicyRequest: {
-        type: 'object',
+        type: 'object', additionalProperties: false,
         required: ['name', 'config'],
         properties: {
-          name: { type: 'string', minLength: 1, maxLength: 120 },
+          name: policyField(120),
           config: { $ref: '#/components/schemas/PolicyConfig' }
         }
       },
+      PolicyInventory: policyInventory('Policy'),
+      PolicySummaryInventory: policyInventory('PolicyIdentity'),
+      PolicyIdentity: {
+        type: 'object', required: ['id', 'name', 'builtin', 'revision'],
+        properties: policyFields, additionalProperties: false
+      },
       Policy: {
-        type: 'object',
-        properties: {
-          id: { type: 'string' },
-          name: { type: 'string' },
-          builtin: { type: 'boolean' },
-          revision: { type: 'integer', minimum: 1 },
-          config: { $ref: '#/components/schemas/PolicyConfig' }
-        },
+        type: 'object', required: ['id', 'name', 'builtin', 'revision', 'config'],
+        properties: { ...policyFields, config: { $ref: '#/components/schemas/PolicyConfig' } },
         additionalProperties: true
       },
       PreviewRequest: {
@@ -702,8 +840,8 @@ export const openApiDocument = {
         required: ['message'],
         not: { anyOf: [{ required: ['config', 'policy_id'] }, { required: ['config', 'policy_revision'] }] },
         properties: {
-          message: { type: 'string', minLength: 1, maxLength: 100000 },
-          sample_reply: { type: 'string', nullable: true, minLength: 1, maxLength: 100000 },
+          message: messageText,
+          sample_reply: { ...messageText, nullable: true },
           policy_id: { type: 'string', minLength: 1, description: 'Ohne Auswahl oder Entwurf gilt standard.' },
           policy_revision: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
           config: { $ref: '#/components/schemas/PolicyConfig' }
@@ -711,31 +849,52 @@ export const openApiDocument = {
       },
       PipelineResult: {
         type: 'object',
-        required: ['reply', 'blocked', 'blocked_step', 'processed_prompt', 'trace'],
+        required: ['reply', 'blocked', 'blocked_step', 'blocked_reason', 'processed_prompt', 'trace'],
+        oneOf: [
+          { properties: { blocked: { enum: [false] }, blocked_step: { enum: [null] }, blocked_reason: { enum: [null] } } },
+          { properties: { blocked: { enum: [true] }, blocked_step: { enum: checkSteps }, blocked_reason: { enum: ['rule', 'check_error'] } } },
+          { properties: { blocked: { enum: [true] }, blocked_step: { enum: ['llm'] }, blocked_reason: { enum: ['model_error'] } } }
+        ],
         properties: {
           reply: { type: 'string' },
           blocked: { type: 'boolean' },
           blocked_step: { type: 'string', nullable: true },
+          blocked_reason: {
+            type: 'string', nullable: true, enum: ['rule', 'check_error', 'model_error', null],
+            description: 'Blockierung durch eine Regel, einen Prüffehler bei fail_closed oder einen Modellfehler.'
+          },
           processed_prompt: { type: 'string', description: 'Eingabe nach erfolgreich durchlaufener Eingangsprüfung, sonst leer.' },
           trace: {
-            type: 'array',
+            type: 'array', minItems: 1, maxItems: 59,
+            description: 'Verlauf, Eingabe, Modell und Antwort in dieser Reihenfolge bis zur ersten Sperre. Deaktivierte Schritte sind als skipped markiert. Im Verlauf sind bis zu 50 einzelne PII-Hinweise möglich.',
             items: {
-              type: 'object',
+              type: 'object', required: ['step', 'status', 'duration_ms', 'detail', 'data'],
+              oneOf: [
+                { properties: {
+                  status: { enum: ['modified'] }, step: { enum: ['pii_history', 'pii_prompt', 'pii_output'] },
+                  data: { required: ['findings'] }
+                } },
+                { properties: { status: { not: { enum: ['modified'] } } } }
+              ],
               properties: {
-                step: { type: 'string' },
+                step: { type: 'string', enum: ['history', ...checkSteps, 'llm'] },
                 status: { type: 'string', enum: ['ok', 'skipped', 'modified', 'warned', 'blocked', 'error'] },
-                duration_ms: { type: 'integer' }, detail: { type: 'string' }, data: jsonObject
+                duration_ms: count, detail: { type: 'string' },
+                data: {
+                  type: 'object',
+                  properties: { findings: { type: 'array', minItems: 1, items: { $ref: '#/components/schemas/TraceFinding' } } }
+                }
               }
             }
           }
         }
       },
       ChatMessage: {
-        type: 'object',
+        type: 'object', additionalProperties: false,
         required: ['role', 'content'],
         properties: {
           role: { type: 'string', enum: ['user', 'assistant'] },
-          content: { type: 'string', minLength: 1, maxLength: 100000 }
+          content: messageText
         }
       },
       ChatRequest: {
@@ -743,32 +902,65 @@ export const openApiDocument = {
         additionalProperties: false,
         required: ['message'],
         properties: {
-          message: { type: 'string', minLength: 1, maxLength: 100000 },
+          message: messageText,
           history: { type: 'array', description: 'Maximal 100.000 Zeichen einschließlich zweier Zeilenumbrüche zwischen Nachrichten.', maxItems: 50, default: [], items: { $ref: '#/components/schemas/ChatMessage' } },
           policy_id: { type: 'string', default: 'standard' },
           policy_revision: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
-          provider: { type: 'string', nullable: true },
-          model: { type: 'string', nullable: true, minLength: 1, maxLength: 200 }
+          provider: { ...modelProvider, nullable: true, enum: [...modelProvider.enum, null] },
+          model: { ...modelName, nullable: true }
         }
       },
       ProcessGenerationRequest: {
-        type: 'object',
+        type: 'object', additionalProperties: false,
         required: ['description'],
         properties: {
           description: { type: 'string', minLength: 20, maxLength: 20000 },
           company_context: { type: 'string', nullable: true, maxLength: 8000 }
         }
       },
+      DraftActivity: {
+        type: 'object', additionalProperties: false,
+        required: ['id', 'name', 'description', 'bpmn_element_type', 'lane_id', 'execution_mode', 'automation_potential', 'risk', 'human_approval', 'control'],
+        properties: {
+          id: draftId, name: { type: 'string', minLength: 1, maxLength: 180 },
+          description: { type: 'string', maxLength: 1500 }, control: { type: 'string', maxLength: 1500 },
+          lane_id: { ...draftId, nullable: true },
+          bpmn_element_type: {
+            type: 'string', enum: [
+              'startEvent', 'endEvent', 'task', 'userTask', 'manualTask', 'serviceTask',
+              'scriptTask', 'businessRuleTask', 'sendTask', 'receiveTask', 'exclusiveGateway',
+              'inclusiveGateway', 'parallelGateway', 'subProcess', 'callActivity'
+            ]
+          },
+          execution_mode: { type: 'string', enum: ['manual', 'rule_automated', 'ai_assisted', 'ai_autonomous'] },
+          automation_potential: { type: 'string', enum: ['none', 'partial', 'full'] },
+          risk: { type: 'string', enum: ['low', 'medium', 'high'] }, human_approval: { type: 'boolean' }
+        }
+      },
       ProcessDraft: {
-        type: 'object',
+        type: 'object', additionalProperties: false,
         required: ['name', 'description', 'owner', 'domain', 'landscape_layer', 'lanes', 'activities', 'flows', 'assumptions', 'warnings'],
         properties: {
-          name: { type: 'string' }, description: { type: 'string' }, owner: { type: 'string' }, domain: { type: 'string' },
+          name: { type: 'string', minLength: 1, maxLength: 180 }, description: { type: 'string', minLength: 1, maxLength: 3000 },
+          owner: { type: 'string', maxLength: 180 }, domain: { type: 'string', maxLength: 180 },
           landscape_layer: { type: 'string', enum: ['management', 'core', 'support'] },
-          lanes: { type: 'array', items: { type: 'object', required: ['id', 'name'], properties: { id: { type: 'string' }, name: { type: 'string' } } } },
-          activities: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          flows: { type: 'array', items: { type: 'object', required: ['id', 'source', 'target'], properties: { id: { type: 'string' }, source: { type: 'string' }, target: { type: 'string' }, label: { type: 'string', nullable: true } } } },
-          assumptions: { type: 'array', items: { type: 'string' } }, warnings: { type: 'array', items: { type: 'string' } }
+          lanes: {
+            type: 'array', maxItems: 20,
+            items: {
+              type: 'object', additionalProperties: false, required: ['id', 'name'],
+              properties: { id: draftId, name: { type: 'string', minLength: 1, maxLength: 160 } }
+            }
+          },
+          activities: { type: 'array', minItems: 3, maxItems: 80, items: { $ref: '#/components/schemas/DraftActivity' } },
+          flows: {
+            type: 'array', minItems: 2, maxItems: 160,
+            items: {
+              type: 'object', additionalProperties: false, required: ['id', 'source', 'target', 'label'],
+              properties: { id: draftId, source: draftId, target: draftId, label: { type: 'string', maxLength: 180, nullable: true } }
+            }
+          },
+          assumptions: { type: 'array', maxItems: 20, items: { type: 'string' } },
+          warnings: { type: 'array', maxItems: 20, items: { type: 'string' } }
         }
       },
       MonitorCheck: {
@@ -781,25 +973,63 @@ export const openApiDocument = {
           path: { type: 'string' },
           kind: { type: 'string', enum: ['health', 'inventory', 'api'] },
           critical: { type: 'boolean' },
-          status: { type: 'string', enum: ['up', 'degraded', 'down'] },
+          status: monitorStatus,
           statusCode: { type: 'integer', nullable: true },
           latencyMs: { type: 'integer' },
           checkedAt: { type: 'string', format: 'date-time' },
           error: { type: 'string' }
         }
       },
+      MonitorService: {
+        type: 'object',
+        required: ['id', 'name', 'status', 'latencyMs', 'endpointsUp', 'endpointsTotal', 'capabilityIssues', 'uptimePercent'],
+        properties: {
+          id: { type: 'string' }, name: { type: 'string' }, status: monitorStatus, latencyMs: count,
+          endpointsUp: count, endpointsTotal: count, capabilityIssues: count, uptimePercent: percentage
+        }
+      },
+      MonitorCapability: {
+        type: 'object', required: ['id', 'name', 'service', 'category', 'status', 'sourceStatus', 'detail'],
+        properties: {
+          id: { type: 'string' }, name: { type: 'string' }, service: { type: 'string' }, category: { type: 'string' },
+          status: { type: 'string', enum: ['available', 'manual', 'unconfigured', 'unavailable', 'issue'] },
+          sourceStatus: { type: 'string' }, detail: { type: 'string' }, parentId: { type: 'string' }
+        }
+      },
+      MonitorSummary: {
+        type: 'object',
+        required: [
+          'servicesUp', 'servicesTotal', 'endpointsUp', 'endpointsTotal', 'capabilitiesAvailable',
+          'capabilitiesTotal', 'averageLatencyMs', 'uptimePercent', 'activeIssues'
+        ],
+        properties: {
+          servicesUp: count, servicesTotal: count, endpointsUp: count, endpointsTotal: count,
+          capabilitiesAvailable: count, capabilitiesTotal: count, averageLatencyMs: count,
+          uptimePercent: percentage, activeIssues: count
+        }
+      },
       MonitoringSnapshot: {
         type: 'object',
         required: ['status', 'checkedAt', 'durationMs', 'checks', 'services', 'capabilities', 'history', 'summary'],
         properties: {
-          status: { type: 'string', enum: ['up', 'degraded', 'down'] },
+          status: monitorStatus,
           checkedAt: { type: 'string', format: 'date-time' },
           durationMs: { type: 'integer' },
           checks: { type: 'array', items: { $ref: '#/components/schemas/MonitorCheck' } },
-          services: { type: 'array', items: jsonObject },
-          capabilities: { type: 'array', items: jsonObject },
-          history: { type: 'object', additionalProperties: { type: 'array', items: jsonObject } },
-          summary: jsonObject
+          services: { type: 'array', items: { $ref: '#/components/schemas/MonitorService' } },
+          capabilities: { type: 'array', items: { $ref: '#/components/schemas/MonitorCapability' } },
+          history: {
+            type: 'object',
+            description: 'Bis zu 60 Messungen pro Endpunkt-ID in zeitlicher Reihenfolge.',
+            additionalProperties: {
+              type: 'array', minItems: 1, maxItems: 60,
+              items: {
+                type: 'object', required: ['status', 'checkedAt', 'latencyMs'],
+                properties: { status: monitorStatus, checkedAt: { type: 'string', format: 'date-time' }, latencyMs: count }
+              }
+            }
+          },
+          summary: { $ref: '#/components/schemas/MonitorSummary' }
         }
       }
     }

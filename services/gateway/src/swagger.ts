@@ -33,6 +33,8 @@ export async function registerApiDocumentation(app: FastifyInstance) {
       'script-src': "'self'",
       'script-src-attr': "'none'",
       'style-src': "'self'",
+      // Swagger UI fügt ein SVG mit genau einem statischen Style-Block ein.
+      'style-src-elem': "'self' 'sha256-RL3ie0nH+Lzz2YNqQN83mnU0J1ot4QL7b99vMdIX99w='",
       'img-src': "'self' data:",
       'font-src': "'self' data:"
     },

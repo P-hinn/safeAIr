@@ -1,0 +1,31 @@
+{
+  "name": "Freigabe & Versand",
+  "description": "Eingang bestätigen, Anfrage prüfen und Rückmeldung geben.",
+  "owner": "Testteam",
+  "domain": "Service",
+  "landscape_layer": "core",
+  "lanes": [{ "id": "lane", "name": "Prüfung" }],
+  "activities": [
+    {
+      "id": "Start", "name": "Eingang", "description": "", "bpmn_element_type": "startEvent",
+      "lane_id": "lane", "execution_mode": "manual", "automation_potential": "none",
+      "risk": "low", "human_approval": false, "control": ""
+    },
+    {
+      "id": "Check", "name": "Anfrage prüfen", "description": "Prüfen < 24 h", "bpmn_element_type": "serviceTask",
+      "lane_id": "lane", "execution_mode": "ai_assisted", "automation_potential": "partial",
+      "risk": "high", "human_approval": true, "control": "Eingang prüfen\nFreigabe einholen"
+    },
+    {
+      "id": "End", "name": "Versand", "description": "", "bpmn_element_type": "endEvent",
+      "lane_id": "lane", "execution_mode": "manual", "automation_potential": "none",
+      "risk": "low", "human_approval": false, "control": ""
+    }
+  ],
+  "flows": [
+    { "id": "F1", "source": "Start", "target": "Check", "label": "Projektjahr" },
+    { "id": "F2", "source": "Check", "target": "End", "label": "Ja, freigegeben" }
+  ],
+  "assumptions": ["Ein Team übernimmt die Prüfung."],
+  "warnings": ["Kontrolle fachlich prüfen."]
+}

@@ -10,7 +10,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-Python%203.12-009688?style=flat-square&logo=fastapi&logoColor=white)
 [![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)](#lokal-starten)
 
-[Architektur](docs/architecture.md) · [Tool-Matrix](docs/tools.md) · [Lokal starten](#lokal-starten) · [API](#api)
+[Arbeitsabläufe](docs/workflows.md) · [Architektur](docs/architecture.md) · [Tool-Matrix](docs/tools.md) · [Testanleitung](docs/testing.md) · [Lokal starten](#lokal-starten) · [API](#api)
 
 </div>
 
@@ -22,12 +22,13 @@ Mit safAIr dokumentierst du, in welchen Geschäftsprozessen KI zum Einsatz kommt
 
 | Bereich | Was du tun kannst |
 |---|---|
-| **Dashboard** | KI-Anteil und Automatisierung getrennt auswerten, offene Punkte nach Priorität und Zuständigkeit filtern, direkt bearbeiten und als CSV exportieren |
+| **Dashboard** | KI-Anteil und Automatisierung getrennt auswerten, offene Punkte nach Priorität, Art und Zuständigkeit filtern, direkt bearbeiten und als CSV exportieren |
 | **Prozesslandkarte** | Prozesse auf der Karte oder in der Liste finden, BPMN bearbeiten, Verantwortungen und Datenflüsse pflegen und die gesamte Karte sichern |
+| **Datenflussregister** | Flüsse nach Prozess, Policy, Werkzeug oder Monitoring-Status filtern, fehlende Kontrollen finden und die Treffer als CSV exportieren |
 | **KI-Entwürfe** | Eine Beschreibung oder Sprachnotiz in einen prüfbaren Prozessentwurf überführen und bei Bedarf übernehmen |
-| **PII & Datenschutz** | Fundstellen prüfen, Originalwerte gezielt einblenden und maskierten Text kopieren oder speichern |
-| **Guardrails und Moderation** | Eingaben und Antworten auf Regelverstöße prüfen, bei eingerichtetem Ollama zusätzlich mit Llama Guard klassifizieren |
-| **Policies und Playground** | Regeln vor dem Speichern testen, mit einer anderen Policy vergleichen, Vorlagen und Prüfberichte herunterladen oder mit Ollama, OpenAI und Anthropic chatten |
+| **Datenschutz (PII)** | Fundstellen prüfen, Originalwerte gezielt einblenden und den maskierten Text lokal nachbearbeiten, kopieren oder speichern |
+| **Guardrails und Moderation** | Eingaben und Antworten prüfen, mit der lokalen Heuristik zu jeder Fundstelle springen und die Treffer ohne Rohwerte exportieren. Mit Ollama ist zusätzlich eine Klassifizierung durch Llama Guard möglich |
+| **Policies und Playground** | Bis zu 20 eigene Testfälle mit zwei Policies vergleichen, Abweichungen prüfen, Berichte exportieren und mit oder ohne Verlauf chatten |
 | **Monitoring und Katalog** | Erreichbarkeit, Antwortzeiten und eingerichtete Prüfdienste einsehen, manuell erfasste Abweichungen bis zum Datenfluss verfolgen |
 | **Red Teaming** | Status und Protokollauszüge bestehender Prüfläufe ansehen |
 
@@ -38,18 +39,34 @@ Mit safAIr dokumentierst du, in welchen Geschäftsprozessen KI zum Einsatz kommt
 3. Öffne **Policies → Nur PII-Anonymisierung → Als Kopie bearbeiten** und stelle **Bei Treffer** auf **Blockieren**. Wähle **Entwurf vor dem Speichern testen** und aktiviere den Vergleich mit der Vorlage. Die Testadresse wird beim Entwurf blockiert und bei der Vorlage maskiert. Erst **Speichern** oder **Speichern und testen** ändert die gemeinsame Policy-Liste.
 4. Öffne im **Dashboard** einen offenen Punkt. Bei einer Übergabe ohne Datenfluss sind Quelle und Ziel bereits ausgewählt. Fehlende Policy-Verknüpfungen führen direkt zum betroffenen Datenfluss. Über **CSV** kannst du die gefilterte Aufgabenliste weitergeben. Die Datei enthält auch Angaben zu Verantwortlichen und Prozessen.
 5. Ergänze im **Workflow-Designer** die Zuständigkeit einer Aktivität und ordne einem Datenfluss eine Policy zu. Die Zuordnung dokumentiert die vorgesehene Kontrolle. Sie startet keine automatische Prüfung des Geschäftsprozesses. **Testen** öffnet die Policy im Playground.
-6. Über **Prozesslandkarte → Sicherung herunterladen** exportierst du Prozesse, Datenflüsse, Verknüpfungen und BPMN-Dokumente als JSON. **Leere Karte** legt nach Bestätigung einen eigenen Arbeitsbereich an. Auf kleinen Bildschirmen öffnet sich die Liste. Über **Karte** gelangst du zur grafischen Ansicht.
+6. Über **Prozesslandkarte → Sicherung herunterladen** exportierst du Prozesse, Datenflüsse, Verknüpfungen und BPMN-Dokumente als JSON. **Leere Karte** legt nach Bestätigung einen eigenen Arbeitsbereich an. Vor dem Wiederherstellen siehst du die Unterschiede zum aktuellen Stand. Bei [Widersprüchen zwischen Karte und BPMN](docs/architecture.md#import-und-export) kannst du die Werte je Feld vergleichen und eine geprüfte Kopie herunterladen. Auf kleinen Bildschirmen und bei mehr als 100 Prozessen oder 500 Datenflüssen startet die Listenansicht. Über **Karte** gelangst du zur grafischen Ansicht.
 
 > [!IMPORTANT]
 > Die Prozesskarte liegt im lokalen Speicher des aktuellen Browsers. Eine JSON-Sicherung enthält auch vertrauliche Beschreibungen und Notizen. Bewahre sie geschützt auf. Der BPMN-Export dient dem Austausch mit Modellierungswerkzeugen. Für eine vollständige Wiederherstellung verwende die JSON-Sicherung. Die serverseitigen Policy-Definitionen sind separat in SQLite gespeichert. Eine Sicherung der Karte enthält nur ihre IDs.
 
 Über **Policies → JSON exportieren** kannst du einzelne Regeln als Vorlage mitnehmen. **JSON importieren** öffnet die Datei als neuen Entwurf. Sie enthält Name, Regeln, Modell und Anbieter. Beim Speichern entsteht eine neue ID. Ordne die neue Policy den gewünschten Datenflüssen zu. Falls jemand die Original-Policy zwischenzeitlich geändert hat, kannst du deinen Stand als Kopie weiterbearbeiten.
 
+### Typische Arbeitsabläufe
+
+Die [Anleitungen mit Beispieldateien](docs/workflows.md) führen dich vom ersten Eintrag bis zur Wiederherstellung.
+
+| Thema | Beispiele |
+|---|---|
+| [Prozesse und Übergaben](docs/workflows.md#prozesse-und-übergaben) | Den Weg externer Daten nachvollziehen, eine Übergabe prüfen oder ein BPMN-Beispiel mit Teilprozess und Frist bearbeiten. |
+| [Offene Kontrollen](docs/workflows.md#offene-kontrollen) | Aus einer CSV-Datei zum betroffenen Datenfluss springen und einen fehlenden Eintrag ergänzen. |
+| [Texte und Policies](docs/workflows.md#texte-und-policies) | Eine Textdatei maskieren, betroffene Datenflüsse finden und zwei Policies an konkreten Beispielen vergleichen. |
+| [Eigene Testreihen](docs/workflows.md#eigene-testreihen) | Erwartungen festlegen, nur abweichende Fälle erneut prüfen und Ergebnisse ohne Testtexte weitergeben. |
+| [Speichern und Wiederherstellen](docs/workflows.md#speichern-und-wiederherstellen) | Versionen aus zwei Tabs vergleichen, eine Zusammenführung prüfen oder nach einem Verbindungsabbruch weiterspeichern. |
+
 ### Screenshots
 
-| Prozesslandkarte – AI Data Flow Map | Workflow-Designer (BPMN) |
+| Prozesslandkarte | Workflow-Designer (BPMN) |
 |---|---|
 | ![Prozesslandkarte mit Datenflüssen zu externen LLM-Anbietern](docs/screenshots/process-map.png) | ![BPMN-Workflow-Designer mit KI-Kennzeichnung pro Aktivität](docs/screenshots/designer.png) |
+
+| Datenflussregister | Datenschutz (PII) |
+|---|---|
+| ![Beispieldaten mit externen Zielen, Zuständigkeiten und offenen Kontrollen](docs/screenshots/data-flows.png) | ![Lokal maskierte E-Mail-Adresse und Position der erkannten Textstelle](docs/screenshots/pii.png) |
 
 | Policy-Vergleich | Plattform-Monitoring |
 |---|---|
@@ -112,6 +129,8 @@ docker compose ps
 | OpenAPI JSON | <http://localhost:8080/openapi.json> |
 | Gateway Health | <http://localhost:8080/health> |
 
+Bei belegten Ports ändere in `.env` beispielsweise `WEB_PORT=3300` und `GATEWAY_PORT=8380`. Compose leitet die lokalen Browser-URLs daraus ab, solange `NUXT_PUBLIC_API_BASE` und `CORS_ORIGINS` nicht ausdrücklich gesetzt sind. Die übrigen Host-Ports stehen in [.env.example](.env.example). Die internen Containeradressen bleiben gleich. Sichere deine Karte vor einem Wechsel des Web-Ports, da der Browser die Daten je Adresse und Port getrennt speichert.
+
 Verwende für Web-App und Gateway denselben Hostnamen. Melde dich zuerst in der Web-App an. Beim Zugriff über andere URLs müssen `NUXT_PUBLIC_API_BASE` und `CORS_ORIGINS` zum tatsächlichen Browserzugriff passen. `docker compose down` stoppt die Container. Das benannte Volume `safair-data` bleibt dabei erhalten.
 
 **Ohne externe Modellzugänge** funktionieren unter anderem die Prozesskarte, lokale PII-Erkennung, Heuristik und der Policy-Vergleich. Die Policy **Standard** setzt bei einem ausgefallenen Prüfschritt mit Fehlerhinweis fort. **Strikt** blockiert in diesem Fall. Beide aktivieren die Eingabemoderation, die `OLLAMA_URL` und das konfigurierte Moderationsmodell benötigt.
@@ -159,38 +178,49 @@ do
 done
 ```
 
-Der zusätzliche Browsertest setzt einen laufenden lokalen Stack mit den eingebauten Policies und Presidio voraus. Er nutzt `SITE_PASSWORD` aus der Umgebung oder der lokalen `.env`. Bei einem abweichenden lokalen Web-Port setze `SMOKE_URL`. Der Test prüft Anmeldung, Policy-Vergleich, Vorlagenimport, Entwurfsvorschau, PII-Ergebnis, Tastaturnavigation, BPMN-Zoom, Layout mit Rückgängig-Funktion, Bearbeitung, Sicherung und Abmeldung bei 1440 und 375 Pixeln. Er verändert keine serverseitigen Policies.
+Der [lokale Browsertest](docs/testing.md) startet mit **Docker Compose** und **OpenSSL** eine getrennte Installation ohne Anbieterzugänge. Ein lokaler Testdienst simuliert die Modellantworten für die Chat-Pipeline. Die Browserprüfungen decken Bedienbarkeit, Wiederherstellung und große Prozesskarten in frischen Browserkontexten ab. Das temporäre Testvolume wird nach dem Durchlauf entfernt.
 
 ```bash
 cd apps/web
 npx playwright install chromium
-npm run test:smoke
+npm run test:stack
 ```
+
+Die [Testanleitung](docs/testing.md) beschreibt auch einzelne Prüfungen gegen eine laufende lokale Installation, Firefox, WebKit und reproduzierbare BPMN-Testreihen.
 
 ## API
 
-Alle Endpunkte laufen über das Gateway. Die vollständige OpenAPI-3-Spezifikation mit Schemas, Beispielen und Fehlercodes liefert die Swagger UI unter `/docs`. Web-App und API teilen sich dieselbe signierte Session.
+Alle Endpunkte laufen über das Gateway. Nach der Anmeldung findest du die interaktive API-Dokumentation unter `/docs` und die OpenAPI-Spezifikation unter `/openapi.json`. Web-App und API teilen sich dieselbe signierte Sitzung.
+
+Für einen ersten Verbindungscheck genügt `GET /ready`. Dieser öffentliche Endpunkt bestätigt nur, dass das Gateway antwortet. Um einen ausgefallenen Dienst zu finden, prüfe nach der Anmeldung `status` und `services` in `GET /health`. Auch bei `status: "degraded"` antwortet das Gateway mit HTTP 200. Die Bereitschaft einzelner Modelle und Prüfdienste siehst du im Monitoring.
 
 | Methode | Pfad | Beschreibung |
 |---|---|---|
+| `GET` | `/ready` | Erreichbarkeit des Gateways ohne Anmeldung |
 | `GET` | `/health` | Aggregierter Status aller Services |
 | `GET` | `/api/monitoring` | Verfügbarkeit, Latenzen und KI-Inventar |
 | `POST` | `/api/monitoring/refresh` | Aktuelle Messung anfordern |
+| `GET` | `/api/pii/health` | Erreichbarkeit des PII-Dienstes |
 | `GET` | `/api/pii/v1/engines` | Verfügbare PII-Engines und Status |
 | `POST` | `/api/pii/v1/analyze` | Personenbezogene Daten erkennen |
 | `POST` | `/api/pii/v1/anonymize` | Personenbezogene Daten anonymisieren |
+| `GET` | `/api/guardrails/health` | Erreichbarkeit des Guardrails-Dienstes |
 | `GET` | `/api/guardrails/v1/engines` | Verfügbare Guardrail-Engines und Status |
 | `POST` | `/api/guardrails/v1/scan/prompt` | Eingabe-Prompt prüfen |
 | `POST` | `/api/guardrails/v1/scan/output` | Modellantwort prüfen |
+| `GET` | `/api/moderation/health` | Erreichbarkeit des Moderationsdienstes |
+| `GET` | `/api/moderation/v1/engines` | Konfigurierte Moderation anzeigen |
 | `POST` | `/api/moderation/v1/moderate` | Inhalt moderieren |
+| `GET` | `/api/redteam/health` | Erreichbarkeit des Dienstes für Prüfläufe |
 | `GET` | `/api/redteam/v1/tools` | Red-Teaming-Tools und Status |
 | `GET` | `/api/redteam/v1/presets` | Erlaubte Scan-Presets |
 | `POST` | `/api/redteam/v1/scans` | Prüflauf aus einer vorhandenen Vorlage |
 | `GET` | `/api/redteam/v1/scans` | Bestehende Prüfläufe auflisten |
-| `GET` | `/api/redteam/v1/scans/{id}` | Status und Ergebnis eines Scans |
+| `GET` | `/api/redteam/v1/scans/{jobId}` | Status und Ergebnis eines Scans |
+| `GET` | `/api/orchestrator/health` | Erreichbarkeit des Orchestrators |
 | `GET` | `/api/orchestrator/v1/providers` | Provider und Modelle auflisten |
 | `GET` · `POST` | `/api/orchestrator/v1/policies` | Policies auflisten oder anlegen |
-| `PUT` · `DELETE` | `/api/orchestrator/v1/policies/{id}` | Eigene Policy ändern oder löschen |
+| `PUT` · `DELETE` | `/api/orchestrator/v1/policies/{policyId}` | Eigene Policy ändern oder löschen |
 | `POST` | `/api/orchestrator/v1/policies/preview` | Eingabe und optionale Beispielantwort ohne Chatmodell prüfen |
 | `POST` | `/api/orchestrator/v1/chat` | Anfrage durch die Safety-Pipeline schicken |
 | `POST` | `/api/orchestrator/v1/processes/generate` | BPMN-Prozessentwurf per LLM erzeugen |
@@ -207,7 +237,7 @@ curl --fail-with-body http://localhost:8080/api/orchestrator/v1/policies/preview
   -d '{"message":"Bitte an lena@example.org senden.","policy_id":"nur-pii"}'
 ```
 
-`processed_prompt` enthält die bearbeitete Eingabe. `trace` dokumentiert das Ergebnis pro Schritt. `blocked` und `blocked_step` zeigen an, ob und wo die Policy blockiert hat. Ohne `sample_reply` werden die Ausgaberegeln übersprungen.
+`processed_prompt` enthält die bearbeitete Eingabe. `trace` dokumentiert das Ergebnis pro Schritt. `blocked` und `blocked_step` zeigen an, ob und wo die Policy blockiert hat. `blocked_reason` unterscheidet einen Regelverstoß (`rule`), einen blockierenden Prüffehler (`check_error`) und einen Modellfehler im Chat (`model_error`). Bei einer durchgelassenen Anfrage ist das Feld `null`. Ohne `sample_reply` werden die Ausgaberegeln übersprungen.
 
 Für eine Vorschau ohne Speicherung kannst du `config` anstelle von `policy_id` senden. Zum Beispiel blockiert diese Regel Eingaben mit erkannten personenbezogenen Daten.
 
@@ -221,14 +251,20 @@ Für eine Vorschau ohne Speicherung kannst du `config` anstelle von `policy_id` 
 }
 ```
 
-`GET /api/orchestrator/v1/policies` liefert pro Policy eine `revision`. Für Änderungen und Löschungen kannst du diese als Query-Parameter `?revision=1` mitschicken. Bei Chat und Vorschau einer gespeicherten Policy heißt das optionale JSON-Feld `policy_revision`. Stimmt die Version nicht mehr, stoppt der Orchestrator mit HTTP 409. Lade die aktuelle Liste und prüfe die Änderungen vor einem erneuten Versuch.
+`GET /api/orchestrator/v1/policies` liefert ausführbare Einträge in `policies` und Metadaten fehlerhafter Einträge in `invalid_policies`. Eigene fehlerhafte Einträge kannst du unter **Policies → Neu konfigurieren** mit neuer Konfiguration und derselben ID wiederherstellen. Der vorherige Regelsatz wird dabei ersetzt.
+
+Für eine Liste ohne Modelle und Regeldetails verwende `GET /api/orchestrator/v1/policies?view=summary`. Jeder Eintrag enthält `id`, `name`, `builtin` und `revision`. Die Zuordnung zu `policies` und `invalid_policies` ist in beiden Ansichten gleich.
+
+Jede Policy hat eine `revision`. Für Änderungen und Löschungen kannst du diese als Query-Parameter `?revision=1` mitschicken. Bei Chat und Vorschau einer gespeicherten Policy heißt das optionale JSON-Feld `policy_revision`. Stimmt die Version nicht mehr, stoppt der Orchestrator mit HTTP 409. Lade die aktuelle Liste und prüfe die Änderungen vor einem erneuten Versuch.
+
+Bei `POST` und `PUT` für Policies kannst du den Header `Idempotency-Key` mit einer neuen UUID pro Speichervorgang setzen. Verwende dieselbe UUID nur für die Wiederholung derselben Anfrage. Der Orchestrator erkennt sie sieben Tage lang. Wie sich [Wiederholungen und Versionskonflikte](docs/architecture.md#orchestrator-und-policies) unterscheiden, beschreibt die Architektur.
 
 ## Sicherheit
 
 - Melde dich mit dem gemeinsamen Passwort nur auf vertrauenswürdigen Geräten an. Die Sitzung läuft nach zwölf Stunden ab. Die Abmeldung löscht das Cookie, die lokale Prozesskarte bleibt im Browser.
-- Die Dienste hinter dem Gateway haben keine eigene Anmeldung. Compose bindet ihre Debug-Ports an `127.0.0.1`. Schütze Web-App und Gateway bei externem Zugriff mit HTTPS.
+- Die Dienste hinter dem Gateway haben keine eigene Anmeldung. Compose bindet ihre Debug-Ports an `127.0.0.1`. Für Web-App und Gateway setzt die Beispielkonfiguration ebenfalls `SAFAIR_BIND_ADDRESS=127.0.0.1`. Bei älteren Installationen ohne diese Variable bleibt die Bindung an alle Host-Schnittstellen erhalten. Schütze Web-App und Gateway bei externem Zugriff mit HTTPS.
 - Verwende für Testläufe fiktive Daten. Die Vorschau ruft kein Chatmodell auf. Aktivierte Prüfdienste können Eingaben dennoch an externe Anbieter übermitteln. Die direkte PII-API gibt Originalfundstellen zurück.
-- Der Chat sendet bis zu 25 freigegebene Nachrichtenpaare aus dem Verlauf. Die aktivierten Eingaberegeln prüfen auch die Nachrichten beider Rollen im Verlauf. `fail_closed` steuert das Verhalten bei Prüffehlern.
+- Der Chat sendet standardmäßig bis zu 25 freigegebene Nachrichtenpaare aus dem Verlauf. Deaktiviere **Chatverlauf mitsenden** für eine einzelne Frage ohne bisherigen Kontext. Solche Fragen und Antworten bleiben auch nach dem Wiedereinschalten vom Verlauf für das Modell ausgeschlossen. Die aktivierten Eingaberegeln prüfen auch die Nachrichten beider Rollen im Verlauf. `fail_closed` steuert das Verhalten bei Prüffehlern.
 - Bewahre Zugangsdaten außerhalb des Repositories auf. `TRUST_PROXY=true` setzt einen vertrauenswürdigen vorgeschalteten Proxy voraus. `COOKIE_SECURE=true` erzwingt sichere Cookies.
 
 Bekannte Grenzen (gemeinsames Passwort statt Benutzerverwaltung, In-Memory-Jobs, SQLite) sind in der [Architekturdokumentation](docs/architecture.md#bekannte-grenzen) beschrieben.

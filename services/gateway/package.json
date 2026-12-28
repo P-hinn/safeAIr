@@ -6,7 +6,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsc -p tsconfig.tests.json && tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.4.3",
@@ -17,6 +17,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "ajv": "^8.21.0",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2"
   },

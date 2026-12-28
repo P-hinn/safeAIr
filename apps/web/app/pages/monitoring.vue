@@ -2,12 +2,14 @@
 import { flowMonitoringLabels, type DataFlowMonitoringStatus } from '~/composables/useProcessMap'
 
 import {
-  monitoringSchema, type MonitorStatus, type CapabilityStatus, type MonitorCheck, type HistorySample, type MonitoringSnapshot
+  monitoringSchema, monitoringReport, type MonitorStatus, type CapabilityStatus, type MonitorCheck, type HistorySample, type MonitoringSnapshot
 } from '~/utils/monitoring'
 
 const gateway = useGateway()
 const health = usePlatformHealth()
-const { dataFlows, demoPreset, processes } = useProcessMap()
+const snapshotRead = useSessionRead()
+const needsLogin = ref(false)
+const { dataFlows, flowLabels, demoPreset, processes, storageLoaded, storageProblem } = useProcessMap()
 const data = shallowRef<MonitoringSnapshot>()
 const error = ref('')
 const loading = ref(false)
@@ -17,20 +19,31 @@ const controller = new AbortController()
 async function refresh(force = false) {
   if (loading.value) return
   loading.value = true
+  snapshotRead.start()
+  needsLogin.value = false
   try {
     const snapshot = await gateway<unknown>(force ? '/api/monitoring/refresh' : '/api/monitoring', {
       method: force ? 'POST' : 'GET', signal: controller.signal, timeout: 20_000
     })
-    data.value = monitoringSchema.parse(snapshot)
+    const current = monitoringSchema.parse(snapshot)
+    if (!current.services.some(item => item.id === activeService.value)) activeService.value = 'all'
+    data.value = current
     error.value = ''
     if (force) void health.refresh()
   } catch (reason) {
-    if (!controller.signal.aborted) error.value = serviceError(reason, 'Die aktuelle Messung konnte nicht geladen werden.')
+    if (controller.signal.aborted) return
+    needsLogin.value = (reason as { status?: number } | null)?.status === 401
+    error.value = serviceError(reason, 'Die aktuelle Messung konnte nicht geladen werden.')
   } finally {
     loading.value = false
   }
 }
 
+// Auch nach einer fehlgeschlagenen manuellen Prüfung nur den aktuellen
+// Stand lesen. Eine neue Messung löst ausschließlich der Button aus.
+snapshotRead.onRenewal(() => needsLogin.value, () => {
+  if (!document.hidden) void refresh()
+})
 onMounted(() => refresh())
 onBeforeUnmount(() => controller.abort())
 useVisiblePolling(() => refresh())
@@ -42,8 +55,19 @@ const sortedChecks = computed(() => [...(data.value?.checks ?? [])]
     return priority[a.status] - priority[b.status] || a.service.localeCompare(b.service)
   }))
 
-const providers = computed(() => data.value?.capabilities.filter((item) => item.category === 'AI Provider') ?? [])
-const providerModels = (providerId: string) => data.value?.capabilities.filter((item) => item.parentId === providerId) ?? []
+function downloadMeasurements() {
+  if (!data.value) return
+  const report = monitoringReport(data.value, sortedChecks.value, Boolean(error.value))
+  const date = localFileDate(new Date(data.value.checkedAt))
+  downloadText('safair-monitoring-' + date + '.json', report, 'application/json')
+}
+
+const providers = computed(() => {
+  const capabilities = data.value?.capabilities ?? []
+  const models = Map.groupBy(capabilities, item => item.parentId)
+  return capabilities.filter(item => item.category === 'AI Provider')
+    .map(item => ({ ...item, models: models.get(item.id) ?? [] }))
+})
 const safetyCapabilities = computed(() => data.value?.capabilities.filter((item) => !['AI Provider', 'AI Model'].includes(item.category)) ?? [])
 const configurationGaps = computed(() => data.value?.capabilities.filter(item => ['unconfigured', 'unavailable'].includes(item.status)) ?? [])
 const capabilityIssues = computed(() => data.value?.capabilities.filter(item => item.status === 'issue') ?? [])
@@ -55,7 +79,7 @@ const flowGroups = computed(() => (Object.keys(flowMonitoringLabels) as DataFlow
   id, label: flowMonitoringLabels[id], flows: dataFlows.value.filter(flow => flow.monitoringStatus === id)
 })))
 const selectedGroup = computed(() => flowGroups.value.find(group => group.id === flowSelection.value))
-const processNames = computed(() => new Map(processes.value.map(process => [process.id, process.name])))
+const processNames = computed(() => choiceLabels(processes.value, process => process.name))
 const endpoints = ref<HTMLElement>()
 
 function selectService(id: string) {
@@ -64,7 +88,7 @@ function selectService(id: string) {
   endpoints.value?.scrollIntoView({ block: 'start' })
 }
 const lastUpdated = computed(() => data.value
-  ? new Intl.DateTimeFormat('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(data.value.checkedAt))
+  ? new Intl.DateTimeFormat('de-DE', { dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(data.value.checkedAt))
   : '–')
 
 function paddedHistory(checkId: string) {
@@ -120,10 +144,13 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
       </div>
     </header>
 
-    <section v-if="dataFlows.length" class="card flow-monitor" aria-labelledby="flow-heading">
+    <section v-if="storageLoaded && storageProblem !== 'invalid' && dataFlows.length" class="card flow-monitor" aria-labelledby="flow-heading">
       <div class="tool-head">
         <h2 id="flow-heading">Manuell dokumentierte Datenflüsse {{ demoPreset === 'custom' ? '' : '· Beispieldaten' }}</h2>
-        <NuxtLink class="tool-link" to="/process-map">Zur Prozesskarte →</NuxtLink>
+        <div class="tool-actions">
+          <NuxtLink class="tool-link" to="/data-flows">Zum Datenflussregister →</NuxtLink>
+          <NuxtLink class="tool-link" to="/process-map">Zur Prozesskarte →</NuxtLink>
+        </div>
       </div>
       <div class="flow-groups">
         <button v-for="group in flowGroups" :key="group.id" class="button-secondary" :disabled="!group.flows.length"
@@ -132,12 +159,9 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
           <strong>{{ group.flows.length }}</strong> {{ group.label }}
         </button>
       </div>
-      <div v-if="selectedGroup" class="flow-links">
-        <NuxtLink v-for="flow in selectedGroup.flows" :key="flow.id" class="tool-link"
-          :to="{ path: '/process-map', query: { process: flow.sourceProcessId, flow: flow.id } }">
-          {{ processNames.get(flow.sourceProcessId) }} · {{ flow.label }} →
-        </NuxtLink>
-      </div>
+      <FlowReferences v-if="selectedGroup" :labels="flowLabels" :flows="selectedGroup.flows" :reference="'monitoring:' + selectedGroup.id">
+        <template #prefix="{ flow }">{{ processNames.get(flow.sourceProcessId) }} · </template>
+      </FlowReferences>
     </section>
 
     <div v-if="!error && !data" role="status" class="monitor-loading card">
@@ -155,18 +179,19 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
     </div>
 
     <template v-else-if="data">
-      <p v-if="error" class="tool-message tool-message--warn" role="alert">Aktualisierung fehlgeschlagen. {{ error }} Sichtbar bleibt die letzte erfolgreiche Messung um {{ lastUpdated }} Uhr.</p>
-      <section class="status-hero" :class="`status-hero--${data.status}`">
+      <p v-if="error" class="tool-message tool-message--warn" role="alert">Aktualisierung fehlgeschlagen. {{ error }} Die angezeigten Werte stammen vom {{ lastUpdated }} Uhr.</p>
+      <section class="status-hero" :class="`status-hero--${error ? 'stale' : data.status}`">
         <div class="hero-status">
           <span class="hero-pulse"><i /></span>
           <div>
             <p>Plattformstatus</p>
-            <h2>{{ data.status === 'up' ? 'Alle kritischen Systeme erreichbar' : data.status === 'degraded' ? 'Einzelne Komponenten eingeschränkt' : 'Kritische Services nicht erreichbar' }}</h2>
+            <h2 v-if="error">Letzte gültige Messung</h2>
+            <h2 v-else>{{ data.status === 'up' ? 'Alle kritischen Systeme erreichbar' : data.status === 'degraded' ? 'Einzelne Komponenten eingeschränkt' : 'Kritische Services nicht erreichbar' }}</h2>
             <span>Letzte Prüfung {{ lastUpdated }} Uhr · abgeschlossen in {{ data.durationMs }} ms</span>
           </div>
         </div>
         <div class="uptime-window">
-          <div class="timeline-label"><span>{{ completed.length }} Messungen · alle Dienste</span><strong>{{ healthRate }} erreichbar</strong></div>
+          <div class="timeline-label"><span>{{ completed.length }} {{ completed.length === 1 ? 'Messung' : 'Messungen' }} · alle Dienste</span><strong>{{ healthRate }} erreichbar</strong></div>
           <div class="uptime-bars">
             <i v-for="(sample, index) in historyWindow" :key="index" :class="sample ? `bar--${sample.status}` : 'bar--empty'" :title="sample ? `${statusLabel(sample.status)} · Ø ${sample.latencyMs} ms` : 'Noch keine Messung'" />
           </div>
@@ -224,7 +249,7 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
             <span class="issue-counter">{{ issueCount }}</span>
           </div>
           <div v-if="!issueCount" class="all-clear">
-            <span>✓</span><strong>Keine offenen Probleme</strong><p>Keine Fehler bei den überwachten Endpunkten oder eingerichteten Komponenten.</p>
+            <span>✓</span><strong>{{ error ? 'Zuletzt keine Probleme erkannt' : 'Keine offenen Probleme' }}</strong><p>Keine Fehler bei den überwachten Endpunkten oder eingerichteten Komponenten.</p>
           </div>
           <div v-else class="issue-list">
             <div v-for="check in endpointIssues" :key="check.id" class="issue-row issue-row--critical">
@@ -266,14 +291,21 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
             </tr>
           </tbody>
         </table>
+        <div class="tool-head report-actions">
+          <p class="tool-note">JSON mit bis zu 60 Messungen je gefiltertem Endpunkt. Modellnamen und Fehlertexte bleiben außen vor.</p>
+          <button class="button-secondary" :disabled="loading || !sortedChecks.length" @click="downloadMeasurements">
+            Messwerte herunterladen ({{ sortedChecks.length }})
+          </button>
+        </div>
       </article>
 
       <article class="card ai-card">
         <div class="section-head">
           <div><p class="section-kicker">AI Landscape</p><h2>Provider & Modelle</h2></div>
-          <span class="section-meta">Live aus dem Orchestrator</span>
+          <span class="section-meta">Aus dem Orchestrator</span>
         </div>
-        <div class="provider-grid">
+        <div v-if="!providers.length" class="tool-empty"><p class="tool-note">Zurzeit sind keine Anbieterdaten verfügbar.</p></div>
+        <div v-else class="provider-grid">
           <div v-for="provider in providers" :key="provider.id" class="provider-card" :class="`provider-card--${provider.status}`">
             <div class="provider-top">
               <span class="provider-logo" aria-hidden="true">{{ provider.name.slice(0, 2).toUpperCase() }}</span>
@@ -281,13 +313,7 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
             </div>
             <h3>{{ provider.name }}</h3>
             <p>{{ provider.detail }}</p>
-            <div class="model-list">
-              <span v-for="model in providerModels(provider.id).slice(0, 5)" :key="model.id">{{ model.name }}</span>
-              <details v-if="providerModels(provider.id).length > 5"><summary>{{ providerModels(provider.id).length - 5 }} weitere Modelle</summary>
-                <span v-for="model in providerModels(provider.id).slice(5)" :key="model.id">{{ model.name }}</span>
-              </details>
-              <small v-if="!providerModels(provider.id).length">Keine Modelle gemeldet</small>
-            </div>
+            <ModelInventory :provider="provider.name" :models="provider.models" />
           </div>
         </div>
       </article>
@@ -319,11 +345,11 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
 .uptime-window { width: min(440px, 40%); }.timeline-label { margin-bottom: 9px; display: flex; justify-content: space-between; color: #91a3be; font-size: 8.5px; }.timeline-label strong { color: #dfe8f5; }.uptime-bars, .mini-history { display: flex; gap: 3px; }.uptime-bars i { height: 29px; flex: 1; border-radius: 3px; }.bar--up { background: #35c98a; }.bar--degraded { background: #e9a23b; }.bar--down { background: #e65d63; }.bar--empty { background: rgba(148,163,184,.18); }
 .monitor-kpis { margin-bottom: 18px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }.monitor-kpi { min-height: 115px; padding: 19px; display: flex; align-items: flex-start; gap: 13px; border: 1px solid var(--border); border-radius: 13px; background: #fff; box-shadow: var(--shadow-sm); }.kpi-symbol { width: 38px; height: 38px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 10px; }.kpi-symbol svg { width: 18px; }.symbol--green { color: var(--ok); background: var(--ok-soft); }.symbol--blue { color: var(--accent); background: var(--accent-soft); }.symbol--purple { color: var(--purple); background: var(--purple-soft); }.symbol--amber { color: var(--warn); background: var(--warn-soft); }.monitor-kpi div { display: flex; flex-direction: column; }.monitor-kpi div > span { color: var(--muted); font-size: 9.5px; font-weight: 600; }.monitor-kpi strong { margin-top: 3px; font-family: 'Manrope', sans-serif; font-size: 24px; line-height: 1.1; }.monitor-kpi strong small { margin-left: 3px; color: var(--muted-light); font-size: 10px; }.monitor-kpi p { margin: 7px 0 0; color: var(--muted); font-size: 8px; }
 .monitor-grid { margin-bottom: 18px; display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(310px, .7fr); gap: 18px; }.services-card, .issues-card, .endpoints-card, .ai-card, .capabilities-card { padding: 0; overflow: hidden; }.section-head { min-height: 67px; padding: 17px 20px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); }.section-head h2 { margin: 3px 0 0; font-size: 15px; }.section-kicker { margin: 0; color: var(--muted-light); font-size: 8px; font-weight: 800; letter-spacing: .9px; text-transform: uppercase; }.section-kicker--issues { color: var(--warn); }.section-meta { color: var(--muted); font-size: 8.5px; }.issue-counter { min-width: 25px; height: 25px; display: grid; place-items: center; border-radius: 50%; color: var(--warn); background: var(--warn-soft); font-size: 9px; font-weight: 800; }
-.service-list { padding: 0 18px 10px; }.service-row { width: 100%; min-height: 67px; padding: 8px 4px; display: flex; align-items: center; gap: 11px; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: #fff; color: var(--text); text-align: left; }.service-row:first-child { border-top: 0; }.service-row:hover, .service-row--active { margin: 0 -8px; padding: 8px 12px; width: calc(100% + 16px); border-radius: 8px; background: var(--surface-soft); color: var(--text); transform: none; }.service-status-icon { width: 31px; height: 31px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 9px; background: var(--ok-soft); }.service-status-icon i { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 4px rgba(22,138,91,.1); }.service-status-icon--degraded { background: var(--warn-soft); }.service-status-icon--degraded i { background: var(--warn); }.service-status-icon--down { background: var(--err-soft); }.service-status-icon--down i { background: var(--err); }.service-info { min-width: 150px; display: flex; flex: 1; flex-direction: column; }.service-info strong { font-size: 10.5px; }.service-info small { margin-top: 3px; color: var(--muted); font-size: 7.5px; }.mini-history { width: 145px; gap: 2px; }.mini-history i { height: 14px; flex: 1; border-radius: 1px; }.mini-history .bar--empty { background: #e9edf3; }.service-latency { width: 58px; display: flex; flex-direction: column; align-items: flex-end; }.service-latency strong { font-size: 9px; }.service-latency small { margin-top: 2px; color: var(--muted); font-size: 7.5px; }.service-row .status-pill { min-width: 88px; justify-content: center; font-size: 7.5px; }
+.service-list { padding: 0 18px 10px; }.service-row { width: 100%; min-height: 67px; padding: 8px 4px; display: flex; align-items: center; gap: 11px; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: #fff; color: var(--text); text-align: left; }.service-row:first-child { border-top: 0; }.service-row:hover, .service-row--active { margin: 0 -8px; padding: 8px 12px; width: calc(100% + 16px); border-radius: 8px; background: var(--surface-soft); color: var(--text); }.service-status-icon { width: 31px; height: 31px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 9px; background: var(--ok-soft); }.service-status-icon i { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 4px rgba(22,138,91,.1); }.service-status-icon--degraded { background: var(--warn-soft); }.service-status-icon--degraded i { background: var(--warn); }.service-status-icon--down { background: var(--err-soft); }.service-status-icon--down i { background: var(--err); }.service-info { min-width: 150px; display: flex; flex: 1; flex-direction: column; }.service-info strong { font-size: 10.5px; }.service-info small { margin-top: 3px; color: var(--muted); font-size: 7.5px; }.mini-history { width: 145px; gap: 2px; }.mini-history i { height: 14px; flex: 1; border-radius: 1px; }.mini-history .bar--empty { background: #e9edf3; }.service-latency { width: 58px; display: flex; flex-direction: column; align-items: flex-end; }.service-latency strong { font-size: 9px; }.service-latency small { margin-top: 2px; color: var(--muted); font-size: 7.5px; }.service-row .status-pill { min-width: 88px; justify-content: center; font-size: 7.5px; }
 .issue-list { padding: 0 17px 11px; }.issue-row { min-height: 58px; display: flex; align-items: flex-start; gap: 9px; padding: 11px 2px; border-top: 1px solid var(--border); }.issue-row:first-child { border-top: 0; }.issue-dot { width: 7px; height: 7px; margin-top: 4px; flex: 0 0 auto; border-radius: 50%; background: var(--warn); }.issue-row--critical .issue-dot { background: var(--err); box-shadow: 0 0 0 4px var(--err-soft); }.issue-row strong { display: block; font-size: 9.5px; }.issue-row p { margin: 4px 0 0; display: -webkit-box; overflow: hidden; color: var(--muted); font-size: 7.8px; line-height: 1.4; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }.all-clear { min-height: 210px; display: flex; align-items: center; justify-content: center; flex-direction: column; text-align: center; }.all-clear > span { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 50%; color: var(--ok); background: var(--ok-soft); font-size: 17px; }.all-clear strong { margin-top: 10px; font-size: 10px; }.all-clear p { max-width: 220px; margin: 5px 0; color: var(--muted); font-size: 8px; line-height: 1.5; }
-.endpoints-card, .ai-card { margin-bottom: 18px; }.endpoint-head { gap: 20px; }.endpoint-filter { display: flex; gap: 4px; overflow-x: auto; }.endpoint-filter button { min-height: 26px; padding: 0 8px; flex: 0 0 auto; border-color: transparent; background: transparent; color: var(--muted); font-size: 7.5px; }.endpoint-filter button:hover { background: var(--surface-soft); color: var(--text); transform: none; }.endpoint-filter button.active { border-color: #ccdaf5; background: var(--accent-soft); color: var(--accent); }
+.endpoints-card, .ai-card { margin-bottom: 18px; }.endpoint-head { gap: 20px; }.endpoint-filter { display: flex; gap: 4px; overflow-x: auto; }.endpoint-filter button { min-height: 26px; padding: 0 8px; flex: 0 0 auto; border-color: transparent; background: transparent; color: var(--muted); font-size: 7.5px; }.endpoint-filter button:hover { background: var(--surface-soft); color: var(--text); }.endpoint-filter button.active { border-color: #ccdaf5; background: var(--accent-soft); color: var(--accent); }
 .endpoint-row { min-width: 0; min-height: 53px; padding: 8px 20px; display: grid; grid-template-columns: 1.5fr 1fr 70px 90px 55px 105px; align-items: center; gap: 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 8.5px; }.endpoint-row--head { min-height: 34px; border-top: 0; background: #fafbfd; color: var(--muted-light); font-size: 7px; font-weight: 800; letter-spacing: .5px; text-transform: uppercase; }.endpoint-name { min-width: 0; display: flex; flex-direction: column; }.endpoint-name strong { color: var(--text); font-size: 9px; }.endpoint-name code { width: fit-content; margin-top: 3px; padding: 0; overflow: hidden; background: transparent; color: var(--muted); font-size: 7.5px; text-overflow: ellipsis; white-space: nowrap; }.type-badge { width: fit-content; padding: 3px 6px; border-radius: 5px; background: #eef2f7; color: #5e6e83; font-size: 7px; font-weight: 700; }.latency-value { color: var(--ok); font-weight: 700; }.latency-medium { color: var(--warn); }.latency-slow { color: var(--err); }.endpoint-row .status-pill { justify-content: center; font-size: 7px; }
-.provider-grid { padding: 18px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }.provider-card { min-height: 165px; padding: 15px; border: 1px solid var(--border); border-top: 3px solid var(--ok); border-radius: 10px; background: #fff; }.provider-card--unconfigured, .provider-card--unavailable { border-top-color: var(--warn); }.provider-card--issue { border-top-color: var(--err); }.provider-top { display: flex; align-items: center; justify-content: space-between; }.provider-logo { width: 31px; height: 31px; display: grid; place-items: center; border-radius: 8px; background: #132a4d; color: #fff; font-size: 8px; font-weight: 800; }.provider-state { display: flex; align-items: center; gap: 4px; color: var(--ok); font-size: 7px; font-weight: 700; }.provider-state i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }.provider-state--unconfigured, .provider-state--unavailable { color: var(--warn); }.provider-state--issue { color: var(--err); }.provider-card h3 { margin: 11px 0 0; font-size: 11px; }.provider-card > p { min-height: 25px; margin: 4px 0 10px; color: var(--muted); font-size: 7.5px; line-height: 1.5; }.model-list { display: flex; flex-wrap: wrap; gap: 4px; }.model-list span { max-width: 150px; padding: 3px 5px; overflow: hidden; border-radius: 4px; background: #f0f3f7; color: #5b697d; font-size: 6.5px; text-overflow: ellipsis; white-space: nowrap; }.model-list small { color: var(--muted-light); font-size: 7px; }
+.provider-grid { padding: 18px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }.provider-card { min-height: 165px; padding: 15px; border: 1px solid var(--border); border-top: 3px solid var(--ok); border-radius: 10px; background: #fff; }.provider-card--unconfigured, .provider-card--unavailable { border-top-color: var(--warn); }.provider-card--issue { border-top-color: var(--err); }.provider-top { display: flex; align-items: center; justify-content: space-between; }.provider-logo { width: 31px; height: 31px; display: grid; place-items: center; border-radius: 8px; background: #132a4d; color: #fff; font-size: 8px; font-weight: 800; }.provider-state { display: flex; align-items: center; gap: 4px; color: var(--ok); font-size: 7px; font-weight: 700; }.provider-state i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }.provider-state--unconfigured, .provider-state--unavailable { color: var(--warn); }.provider-state--issue { color: var(--err); }.provider-card h3 { margin: 11px 0 0; font-size: 11px; }.provider-card > p { min-height: 25px; margin: 4px 0 10px; color: var(--muted); font-size: 7.5px; line-height: 1.5; }
 .capability-summary { display: flex; gap: 9px; color: var(--muted); font-size: 8px; }.capability-summary .cap-ready { color: var(--ok); }.capability-grid { padding: 10px 18px 16px; display: grid; grid-template-columns: 1fr 1fr; column-gap: 20px; }.capability-item { min-height: 70px; padding: 10px 2px; display: flex; align-items: flex-start; gap: 9px; border-top: 1px solid var(--border); }.capability-item:nth-child(-n+2) { border-top: 0; }.capability-icon { width: 30px; height: 30px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 8px; color: var(--ok); background: var(--ok-soft); font-size: 7px; font-weight: 800; }.capability-icon--unconfigured, .capability-icon--unavailable { color: var(--warn); background: var(--warn-soft); }.capability-icon--issue { color: var(--err); background: var(--err-soft); }.capability-info { min-width: 0; display: flex; flex: 1; flex-direction: column; }.capability-info strong { font-size: 9px; }.capability-info small { margin-top: 2px; color: var(--muted-light); font-size: 7px; }.capability-info p { margin: 4px 0 0; display: -webkit-box; overflow: hidden; color: var(--muted); font-size: 7.5px; line-height: 1.4; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }.capability-status { padding: 4px 6px; display: flex; align-items: center; gap: 4px; border-radius: 99px; color: var(--ok); background: var(--ok-soft); font-size: 6.5px; font-weight: 700; white-space: nowrap; }.capability-status i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; }.capability-status--unconfigured, .capability-status--unavailable { color: var(--warn); background: var(--warn-soft); }.capability-status--issue { color: var(--err); background: var(--err-soft); }
 @media (max-width: 1180px) { .monitor-kpis { grid-template-columns: 1fr 1fr; }.monitor-grid { grid-template-columns: 1fr; }.provider-grid { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 760px) { .monitoring-head { align-items: flex-start; }.monitor-actions { width: 100%; align-items: stretch; flex-direction: column; }.auto-refresh { justify-content: center; }.status-hero { align-items: flex-start; flex-direction: column; }.uptime-window { width: 100%; }.monitor-kpis { grid-template-columns: 1fr; }.mini-history { display: none; }.service-info { min-width: 0; }.service-latency { display: none; }.provider-grid, .capability-grid { grid-template-columns: 1fr; }.capability-item:nth-child(2) { border-top: 1px solid var(--border); }.endpoint-head { align-items: flex-start; flex-direction: column; }.endpoint-filter { max-width: 100%; } }
@@ -344,7 +370,6 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
 .endpoint-filter button, .endpoint-filter button.active, .type-badge { border-radius: 0; }
 .endpoint-filter button.active { border-color: var(--ink); background: var(--ink); color: var(--paper); }
 .provider-card { border-radius: 0; background: transparent; }
-.model-list span { border: 1px solid var(--border); border-radius: 0; background: var(--surface-soft); }
 
 /* Readability and hierarchy: status, summaries and detail tables use distinct planes. */
 .auto-refresh { font-size: 12px; }
@@ -385,13 +410,12 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
 .endpoint-name code { font-size: 10px; }
 .type-badge, .endpoint-row .status-pill { font-size: 9.5px; }
 .provider-grid, .capability-grid { background: var(--surface-muted); }
-.provider-card { min-height: 190px; padding: 18px; border-color: var(--border-strong); background: var(--surface-raised); }
+.provider-card { min-width: 0; overflow-wrap: anywhere; min-height: 190px; padding: 18px; border-color: var(--border-strong); background: var(--surface-raised); }
 .provider-state { font-size: 10px; }
 .provider-state--manual { color: var(--warn); }
 .provider-logo { color: var(--ink); background: var(--surface-muted); font-size: 11px; }
 .provider-card h3 { font-size: 14px; }
 .provider-card > p { font-size: 10.5px; line-height: 1.55; }
-.model-list span, .model-list small { font-size: 9.5px; }
 .capability-item { min-height: 88px; padding-block: 14px; border-top-color: var(--border-strong); }
 .capability-info strong { font-size: 12px; }
 .capability-info small { font-size: 10px; }
@@ -401,9 +425,6 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
 .monitoring-page .optional { margin: 0; padding: 14px 18px; border-top: 1px solid var(--border); }
 .monitoring-page .issue-list { max-height: 430px; overflow-y: auto; }
 .monitoring-page .issue-row div, .monitoring-page .capability-info { overflow-wrap: anywhere; min-width: 0; }
-.monitoring-page .model-list details { font-size: 12px; overflow-wrap: anywhere; }
-.monitoring-page .model-list summary { cursor: pointer; color: #354dcc; }
-.monitoring-page .model-list details span { display: block; margin-top: 6px; }
 .monitoring-page .monitor-actions { flex-wrap: wrap; }
 .monitoring-page .auto-refresh { white-space: normal; }
 .monitoring-page .service-row { text-transform: none; letter-spacing: normal; }
@@ -417,8 +438,7 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
 .flow-groups button[aria-expanded=true] { background: var(--ink); color: var(--acid); }
 .flow-groups button.deviation:not(:hover):not([aria-expanded=true]) { color: var(--err); background: var(--err-soft); }
 .flow-groups button:disabled { opacity: 1; background: var(--surface-muted); color: var(--muted); border-color: transparent; }
-.flow-links { display: grid; gap: 10px; padding-top: 14px; }
-.endpoints-card { scroll-margin-top: 85px; container-type: inline-size; }
+.endpoints-card { container-type: inline-size; }
 .endpoint-table { width: 100%; border-collapse: collapse; text-align: left; }
 .endpoint-table thead, .endpoint-table tbody { display: block; }
 .endpoint-table th, .endpoint-table td { min-width: 0; text-align: left; }
@@ -445,4 +465,8 @@ const serviceName = (id: string) => data.value?.services.find((service) => servi
   .flow-groups button { padding: 5px; font-size: 12px; }
   .monitoring-page .timeline-label { flex-wrap: wrap; gap: 6px; }
 }
+.report-actions { margin-top: 16px; }
+.report-actions p { flex: 1 1 300px; }
+.status-hero--stale { border-top-color: var(--warn); }
+.status-hero--stale .hero-pulse i { background: #f0a43a; box-shadow: none; }
 </style>

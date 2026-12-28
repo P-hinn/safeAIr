@@ -3,13 +3,13 @@
 import importlib.util
 import os
 
-from .base import EngineInfo, PiiFinding, mask_by_findings
+from .base import EngineInfo, PiiFinding, cloud_finding
 
 _INSTALLED = importlib.util.find_spec("boto3") is not None
 
 
 def _configured() -> bool:
-    return all(os.environ.get(key) for key in ("AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"))
+    return all(os.environ.get(key, "").strip() for key in ("AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"))
 
 
 class AwsComprehendEngine:
@@ -24,7 +24,7 @@ class AwsComprehendEngine:
                 "AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY in .env setzen.",
             )
         else:
-            status, detail = "ready", "Cloud-API (detect_pii_entities), en/es u. a."
+            status, detail = "ready", "Cloud-API (detect_pii_entities) für Englisch und Spanisch."
         return EngineInfo(
             name=self.name,
             title="AWS Comprehend (PII)",
@@ -39,17 +39,9 @@ class AwsComprehendEngine:
 
         client = boto3.client("comprehend", region_name=os.environ["AWS_REGION"])
         response = client.detect_pii_entities(Text=text, LanguageCode=language)
+        if not isinstance(response.get("Entities"), list):
+            raise ValueError("Fehlende Trefferliste von AWS Comprehend.")
         return [
-            PiiFinding(
-                entity_type=e["Type"],
-                start=e["BeginOffset"],
-                end=e["EndOffset"],
-                score=round(float(e["Score"]), 3),
-                text=text[e["BeginOffset"] : e["EndOffset"]],
-            )
-            for e in response["Entities"]
+            cloud_finding(text, item["Type"], item["BeginOffset"], item["EndOffset"], item["Score"])
+            for item in response["Entities"]
         ]
-
-    def anonymize(self, text: str, language: str) -> tuple[str, list[PiiFinding]]:
-        findings = self.analyze(text, language)
-        return mask_by_findings(text, findings), findings

@@ -11,6 +11,7 @@ const loading = ref(false)
 const error = ref('')
 const labels = { running: 'Läuft', completed: 'Abgeschlossen', failed: 'Fehlgeschlagen' }
 const formatter = new Intl.DateTimeFormat('de-DE', { dateStyle: 'medium', timeStyle: 'short' })
+const fetching = computed(() => status.value === 'idle' || status.value === 'pending')
 const running = computed(() => data.value?.scans.some(scan => scan.status === 'running'))
 let controller: AbortController | undefined
 
@@ -41,7 +42,7 @@ async function showJob(id: string) {
 }
 
 async function reload() {
-  if (status.value === 'pending') return
+  if (fetching.value) return
   await refresh()
   if (selectedId.value) await showJob(selectedId.value)
 }
@@ -60,12 +61,12 @@ onBeforeUnmount(closeJob)
         <h1>Red Teaming</h1>
         <p class="page-description">Sieh dir den Status vorhandener Prüfläufe und die letzten Protokollzeilen an. Laufende Prüfungen werden im sichtbaren Tab alle zehn Sekunden aktualisiert.</p>
       </div>
-      <button class="button-secondary" :disabled="status === 'pending' || loading" @click="reload">Aktualisieren</button>
+      <button class="button-secondary" :disabled="fetching || loading" @click="reload">Aktualisieren</button>
     </header>
     <section class="tool-stack card">
       <div class="tool-head">
         <h2>Prüfläufe</h2>
-        <span class="tool-note" role="status">{{ status === 'pending' ? 'Lade Status …' : running ? 'Prüfung läuft' : '' }}</span>
+        <span class="tool-note" role="status">{{ fetching ? 'Lade Status …' : running ? 'Prüfung läuft' : '' }}</span>
       </div>
       <p v-if="status === 'error'" class="tool-message tool-message--error" role="alert">Die Prüfläufe konnten nicht geladen werden. Bitte aktualisieren.</p>
       <div v-else-if="data && !data.scans.length" class="tool-empty">
@@ -105,7 +106,7 @@ onBeforeUnmount(closeJob)
 <style scoped>
 .scan { border-top: 1px solid var(--border); }
 .scan-row { display: flex; padding: 14px 0; gap: 12px; align-items: center; flex-wrap: wrap; width: 100%; background: transparent; color: var(--ink); text-align: left; text-transform: none; font-size: 13px; letter-spacing: normal; border: 0; border-radius: 0; }
-.scan-row:hover, .scan-row[aria-expanded=true] { transform: none; background: var(--surface-muted); }
+.scan-row:hover, .scan-row[aria-expanded=true] { background: var(--surface-muted); }
 .scan-row strong { margin-right: auto; }
 .completed { color: var(--ok); }
 .failed { color: var(--err); }

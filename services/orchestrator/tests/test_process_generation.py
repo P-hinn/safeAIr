@@ -179,3 +179,87 @@ def test_generation_request_keeps_strict_schema_and_disables_storage(monkeypatch
     for entry in [schema, *schema["$defs"].values()]:
         assert entry["additionalProperties"] is False
         assert set(entry["required"]) == set(entry["properties"])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("name", "    "), ("name", "Test\x00"), ("unknown", "unklar"),
+    ("name", "Test\uffff"), ("description", "\n\t "),
+])
+def test_unusable_draft_is_rejected_before_publication(field, value):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        ProcessDraft.model_validate({**valid_draft().model_dump(), field: value})
+
+
+def test_incomplete_responses_are_not_used_as_final_drafts():
+    from app.process_generation import ProviderResponseError
+
+    output = [{"content": [{"type": "output_text", "text": valid_draft().model_dump_json()}]}]
+    for status in ("failed", "incomplete", "cancelled"):
+        with pytest.raises(ProviderResponseError):
+            _extract_response_text({"status": status, "output": output})
+    with pytest.raises(InvalidDraftError):
+        _extract_response_text({"output": [*output, {"content": [{"type": "refusal"}]}]})
+
+
+def test_audio_size_and_filename_are_checked_before_sending(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("OPENAI_API_KEY", "example")
+    monkeypatch.setattr("app.main.MAX_AUDIO_BYTES", 4)
+    request = httpx.Request("POST", "https://provider.test/")
+    response = httpx.Response(200, request=request, json={"text": "Diktat"})
+    with patch("app.process_generation.httpx.AsyncClient.post", return_value=response) as post:
+        for content, expected in [(b"", 422), (b"12345", 422), (b"1234", 200)]:
+            result = TestClient(app).post("/v1/audio/transcriptions", files={
+                "audio": ("privater-name.mp4", content, "audio/mp4; codecs=mp4a")
+            })
+            assert result.status_code == expected
+        post.assert_awaited_once()
+        assert post.call_args.kwargs["files"]["file"] == ("sprachnotiz.mp4", b"1234", "audio/mp4")
+
+
+def test_upstream_http_errors_do_not_include_body_or_filename(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("OPENAI_API_KEY", "example")
+    request = httpx.Request("POST", "https://provider.test/")
+    response = httpx.Response(429, request=request, text="interner Inhalt")
+    with patch("app.process_generation.httpx.AsyncClient.post", return_value=response):
+        for result in (
+            TestClient(app).post("/v1/audio/transcriptions", files={"audio": ("privat.webm", b"1234", "audio/webm")}),
+            TestClient(app).post("/v1/processes/generate", json={"description": "Eine Rechnung prüfen und bezahlen."}),
+        ):
+            assert result.status_code == 502
+            assert "HTTP 429" in result.text
+            assert "interner Inhalt" not in result.text
+            assert "privat" not in result.text
+
+
+@pytest.mark.parametrize(("container", "message"), [
+    ({"error": {"message": "Intern"}}, {}),
+    ({"incomplete_details": {"reason": "max_output_tokens"}}, {}),
+    ({}, {"status": "incomplete"}),
+    ({}, {"role": "user"}),
+    ({}, {"type": "function_call"}),
+])
+def test_rejects_misdirected_or_contradictory_drafts(container, message):
+    from app.process_generation import ProviderResponseError
+
+    output = {"content": [{"type": "output_text", "text": valid_draft().model_dump_json()}], **message}
+    with pytest.raises(ProviderResponseError):
+        _extract_response_text({"output": [output], "status": "completed", **container})
+
+
+def test_failed_transcription_never_exposes_partial_text(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("OPENAI_API_KEY", "example")
+    failure = httpx.Response(200, request=httpx.Request("POST", "https://provider.test/"),
+                             json={"error": {"message": "Intern"}, "text": "Unvollständiges Diktat"})
+    with patch("app.process_generation.httpx.AsyncClient.post", return_value=failure):
+        response = TestClient(app).post("/v1/audio/transcriptions", files={"audio": ("probe.mp4", b"1234", "audio/mp4")})
+    assert response.status_code == 502
+    assert "Intern" not in response.text
+    assert "Diktat" not in response.text

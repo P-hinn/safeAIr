@@ -1,13 +1,37 @@
 <script setup lang="ts">
+import { processStorageControls } from '~/utils/processStorage'
+
 const route = useRoute()
 const { bindStorage, storageProblem } = useProcessMap()
-bindStorage()
+const storage = bindStorage()
+provide(processStorageControls, storage)
+const { canRefresh } = storage
+const refreshError = ref('')
+watch([storageProblem, canRefresh, () => route.path], () => { refreshError.value = '' })
+
+async function refreshMap() {
+  try {
+    await storage.refreshUntouched()
+    await nextTick()
+    document.getElementById('main-content')?.focus({ preventScroll: true })
+  } catch (reason) {
+    refreshError.value = reason instanceof Error && !(reason instanceof DOMException)
+      ? reason.message : 'Die neue Karte konnte nicht geladen werden.'
+  }
+}
+
 const config = useRuntimeConfig()
-const expired = useState('session-expired', () => false)
+const expandedWorkspace = useExpandedWorkspace()
 const health = usePlatformHealth()
-const { label: healthLabel, state: healthState } = health
+const { label: healthLabel, state: healthState, status: healthStatus, expired } = health
 onMounted(health.refresh)
 useVisiblePolling(health.refresh)
+// Beim Wechsel zwischen zwei Fenstern bleibt der erste Tab oft sichtbar.
+function checkSession() {
+  if (expired.value && !document.hidden) void health.refresh()
+}
+onMounted(() => window.addEventListener('focus', checkSession))
+onBeforeUnmount(() => window.removeEventListener('focus', checkSession))
 const mobileNavOpen = ref(false)
 const navToggle = ref<HTMLButtonElement>()
 const navClose = ref<HTMLButtonElement>()
@@ -29,7 +53,7 @@ onBeforeUnmount(() => media?.removeEventListener('change', syncMobile))
 function closeNavigation() {
   if (!mobileNavOpen.value || tourNavigation.value) return
   mobileNavOpen.value = false
-  nextTick(() => navToggle.value?.focus())
+  nextTick(() => navToggle.value?.focus({ preventScroll: true }))
 }
 
 function openNavigation() {
@@ -45,6 +69,11 @@ const apiDocsUrl = computed(() => {
   return apiBase ? `${apiBase}/docs/` : '/docs/'
 })
 
+const tourLinks: Record<string, string> = {
+  '/': 'dashboard-link', '/process-map': 'process-map-link', '/data-flows': 'register-link',
+  '/monitoring': 'monitoring-link', '/playground': 'playground-link'
+}
+
 const navigation = [
   {
     label: 'Übersicht',
@@ -57,6 +86,7 @@ const navigation = [
   {
     label: 'Governance',
     items: [
+      { to: '/data-flows', label: 'Datenflussregister', icon: 'flows' },
       { to: '/policies', label: 'Policies', icon: 'policy' },
       { to: '/tools', label: 'AI-Tool-Katalog', icon: 'tools' }
     ]
@@ -105,12 +135,12 @@ watch(sidebarCollapsed, (value) => {
 
 <template>
   <div class="app-shell" :class="{ 'app-shell--collapsed': sidebarCollapsed && !tourNavigation }" @keydown.esc="closeNavigation">
-    <a class="skip-main" href="#main-content">Zum Inhalt</a>
+    <a class="skip-main" :inert="!!expandedWorkspace || mobileNavOpen" href="#main-content">Zum Inhalt</a>
     <div v-if="mobileNavOpen" class="nav-backdrop" @click="closeNavigation" />
 
-    <aside id="navigation" :inert="mobile && !mobileNavOpen" class="sidebar" data-onboarding="sidebar-shell" :class="{ 'sidebar--open': mobileNavOpen, 'sidebar--collapsed': sidebarCollapsed && !tourNavigation }">
+    <aside id="navigation" :inert="!!expandedWorkspace || (mobile && !mobileNavOpen)" class="sidebar" data-onboarding="sidebar-shell" :class="{ 'sidebar--open': mobileNavOpen, 'sidebar--collapsed': sidebarCollapsed && !tourNavigation }">
       <div class="brand-block">
-        <NuxtLink to="/" class="brand" :aria-label="sidebarCollapsed && !mobile && !tourNavigation ? 'safAIr Startseite' : undefined" title="Startseite">
+        <NuxtLink to="/" class="brand" :aria-label="sidebarCollapsed && !mobile && !tourNavigation ? 'safAIr Startseite' : undefined" title="Startseite" @click="closeNavigation">
           <span aria-hidden="true" class="brand-mark">sA</span>
           <span>
             <strong>saf<span>AI</span>r</strong>
@@ -134,8 +164,9 @@ watch(sidebarCollapsed, (value) => {
             :key="item.to"
             :to="item.to"
             class="nav-item"
+            @click="closeNavigation"
             :aria-label="item.label" :title="sidebarCollapsed ? item.label : undefined"
-            :data-onboarding="item.to === '/' ? 'dashboard-link' : item.to === '/process-map' ? 'process-map-link' : item.to === '/monitoring' ? 'monitoring-link' : item.to === '/playground' ? 'playground-link' : undefined"
+            :data-onboarding="tourLinks[item.to]"
           >
             <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <template v-if="item.icon === 'dashboard'">
@@ -148,6 +179,9 @@ watch(sidebarCollapsed, (value) => {
               </template>
               <template v-else-if="item.icon === 'monitoring'">
                 <path d="M3 12h4l2-6 4 12 2-6h6" /><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z" />
+              </template>
+              <template v-else-if="item.icon === 'flows'">
+                <path d="M3 6h17l-3-3m3 3-3 3M21 18H4l3-3m-3 3 3 3M6 12h12" />
               </template>
               <template v-else-if="item.icon === 'policy'">
                 <path d="M7 3h8l4 4v14H7z" /><path d="M15 3v5h4M10 12h6M10 16h6" />
@@ -203,7 +237,7 @@ watch(sidebarCollapsed, (value) => {
     </aside>
 
     <div class="workspace" :inert="mobile && mobileNavOpen">
-      <header class="topbar">
+      <header class="topbar" :class="{ 'topbar--expired': expired }" :inert="!!expandedWorkspace">
         <div class="topbar-left">
           <button ref="navToggle" class="mobile-menu" aria-label="Navigation öffnen" aria-controls="navigation" :aria-expanded="mobileNavOpen" @click="openNavigation">
             <span /><span /><span />
@@ -213,7 +247,14 @@ watch(sidebarCollapsed, (value) => {
             <strong>{{ pageTitle }}</strong>
           </div>
         </div>
-        <div class="topbar-actions">
+        <div v-if="expired" class="session-renewal" role="alert">
+          <strong>Sitzung abgelaufen</strong>
+          <a class="tool-link" href="/sitzung" target="_blank" rel="noopener" aria-label="Erneut anmelden (neuer Tab)">Erneut anmelden <span aria-hidden="true">↗</span></a>
+          <button type="button" class="button-secondary" :disabled="healthStatus === 'pending'" title="Anmeldung prüfen" aria-label="Anmeldung prüfen" @click="health.refresh()">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 5v5h-5"/><path d="M20 10a8 8 0 1 0-1 6"/></svg>
+          </button>
+        </div>
+        <div v-else class="topbar-actions">
           <NuxtLink to="/monitoring" class="topbar-link topbar-monitor" :data-health="healthState" :title="healthLabel"><span /> {{ healthState === 'ok' ? 'Live Monitoring' : healthLabel }}</NuxtLink>
           <form action="/auth/logout" method="post" class="logout-form">
             <button class="user-avatar" title="Sicher abmelden" aria-label="Abmelden"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 3v8" /><path d="M6.3 6.8a8 8 0 1 0 11.4 0" /></svg><span>Abmelden</span></button>
@@ -222,13 +263,17 @@ watch(sidebarCollapsed, (value) => {
       </header>
 
       <main id="main-content" class="main" tabindex="-1">
-        <div v-if="expired" role="alert" class="tool-message tool-message--warn session-notice">
-          Deine Sitzung ist abgelaufen. Sichere offene Änderungen vor der Anmeldung.
-          <a class="tool-link" :href="'/login?next=' + encodeURIComponent(route.fullPath)">Erneut anmelden</a>
-        </div>
         <div v-if="storageProblem && route.path !== '/process-map'" class="tool-message tool-message--warn session-notice" role="alert">
-          Die lokale Prozesskarte konnte nicht geladen oder gespeichert werden.
-          <NuxtLink class="tool-link" to="/process-map">Speicherstatus prüfen</NuxtLink>
+          <template v-if="storageProblem === 'conflict'">
+            <span>Die Prozesskarte wurde in einem anderen Tab geändert. Hier siehst du noch den Stand dieses Tabs.</span>
+            <button v-if="canRefresh" class="button-secondary" @click="refreshMap">Neuen Kartenstand laden</button>
+            <NuxtLink class="tool-link" to="/process-map">Stände vergleichen</NuxtLink>
+            <span v-if="refreshError">{{ refreshError }}</span>
+          </template>
+          <template v-else>
+            {{ storageProblem === 'invalid' ? 'Die lokale Prozesskarte ist nicht lesbar.' : 'Der Browserspeicher ist nicht verfügbar oder voll.' }}
+            <NuxtLink class="tool-link" to="/process-map">Speicherstatus prüfen</NuxtLink>
+          </template>
         </div>
         <NuxtPage />
       </main>
@@ -284,7 +329,13 @@ watch(sidebarCollapsed, (value) => {
 
 * { box-sizing: border-box; }
 
-html { min-width: 320px; background: var(--paper); }
+/* Tastaturfokus und Sprungziele unterhalb der festen Kopfzeile anzeigen. */
+html {
+  --topbar-height: 70px;
+  min-width: 320px;
+  background: var(--paper);
+  scroll-padding-block-start: calc(var(--topbar-height) + 16px);
+}
 
 body {
   margin: 0;
@@ -326,7 +377,7 @@ a { color: inherit; }
 .sidebar--collapsed .sidebar-footer { padding: 12px 9px; }
 .sidebar--collapsed .onboarding-restart { padding: 0; justify-content: center; font-size: 0; }
 .sidebar-collapse { width: 25px; min-height: 31px; padding: 0; position: absolute; z-index: 2; top: 23px; right: -1px; border-radius: 16px 0 0 16px; border-color: var(--border-strong); background: var(--paper); color: var(--ink); font-size: 20px; }
-.sidebar-collapse:hover { background: var(--acid); color: var(--ink); transform: none; }
+.sidebar-collapse:hover { background: var(--acid); color: var(--ink); }
 
 .brand-block {
   min-height: 78px;
@@ -395,7 +446,7 @@ a { color: inherit; }
   color: var(--ink);
   font-size: 9.5px;
 }
-.onboarding-restart:hover { border-color: var(--ink); background: var(--acid); color: var(--ink); transform: none; }
+.onboarding-restart:hover { border-color: var(--ink); background: var(--acid); color: var(--ink); }
 .onboarding-restart svg { width: 15px; height: 15px; flex: 0 0 auto; }
 
 .workspace { width: calc(100% - 244px); min-width: 0; min-height: 100vh; margin-left: 244px; background: var(--workspace); transition: width 180ms ease, margin-left 180ms ease; }
@@ -404,7 +455,7 @@ a { color: inherit; }
   position: sticky;
   z-index: 20;
   top: 0;
-  height: 70px;
+  height: var(--topbar-height);
   padding: 0 36px;
   display: flex;
   align-items: center;
@@ -422,7 +473,7 @@ a { color: inherit; }
 .topbar-monitor span { width: 7px; height: 7px; border-radius: 50%; background: var(--acid); box-shadow: 0 0 0 1px var(--ink); }
 .logout-form { margin: 0; }
 .user-avatar { width: 38px; height: 38px; min-height: 38px; padding: 0; position: relative; display: grid; place-items: center; border: 1px solid var(--ink); border-radius: 50%; background: var(--acid); color: var(--ink); font-size: 11px; font-weight: 800; box-shadow: none; }
-.user-avatar:hover { border-color: var(--ink); background: var(--ink); color: var(--paper); transform: none; }
+.user-avatar:hover { border-color: var(--ink); background: var(--ink); color: var(--paper); }
 .user-avatar span { min-width: 76px; padding: 8px 9px; position: absolute; top: calc(100% + 7px); right: 0; border: 1px solid var(--ink); border-radius: 0; background: var(--ink); color: var(--paper); font-size: 10.5px; font-weight: 700; box-shadow: none; opacity: 0; pointer-events: none; transform: translateY(-3px); transition: 140ms; }
 .user-avatar:hover span, .user-avatar:focus-visible span { opacity: 1; transform: translateY(0); }
 .mobile-menu, .mobile-close { display: none; }
@@ -464,10 +515,10 @@ button, .button {
   text-transform: uppercase;
   text-decoration: none;
   cursor: pointer;
-  transition: transform 160ms ease, color 160ms ease, background-color 160ms ease, border-color 160ms ease;
+  transition: color 160ms ease, background-color 160ms ease, border-color 160ms ease;
 }
-button:hover, .button:hover { background: var(--acid); border-color: var(--ink); color: var(--ink); transform: translateY(-2px); }
-button:disabled { opacity: 0.5; cursor: default; transform: none; }
+button:hover, .button:hover { background: var(--acid); border-color: var(--ink); color: var(--ink); }
+button:disabled { opacity: 0.5; cursor: default; }
 .button-secondary { background: transparent; border-color: var(--ink); color: var(--ink); }
 .button-secondary:hover { background: var(--ink); border-color: var(--ink); color: var(--paper); }
 .button-ghost { background: transparent; border-color: transparent; color: var(--muted); }
@@ -500,16 +551,21 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 
 .nav-backdrop { display: none; }
 .session-notice { margin-bottom: 20px; }
+.topbar--expired { background: var(--warn-soft); }
+.session-renewal { display: grid; grid-template-columns: auto auto; align-items: center; column-gap: 16px; row-gap: 2px; font-size: 13px; }
+.session-renewal button { grid-column: 2; grid-row: 1 / 3; min-height: 38px; width: 38px; padding: 0; }
+.session-renewal .tool-link { text-decoration: underline; }
 .skip-main { position: fixed; top: -100px; left: 16px; z-index: 99; padding: 12px; color: var(--ink); background: var(--acid); }
 .skip-main:focus { top: 10px; }
 .main:focus { outline: none; }
 [data-health="warn"] > span { background: #ffb64a; }
 [data-health="error"] > span { background: #e85c57; }
 [data-health="pending"] > span { background: #bbb8ae; }
-button:disabled:hover { transform: none; }
 
 
 @media (max-width: 980px) {
+  html:has(.nav-backdrop) { overflow-y: hidden; }
+  .sidebar { overscroll-behavior: contain; }
   .sidebar, .sidebar--collapsed { width: 244px; transform: translateX(-100%); box-shadow: 20px 0 50px rgba(23,23,20,.2); }
   .sidebar--open { transform: translateX(0); }
   .workspace, .app-shell--collapsed .workspace { width: 100%; margin-left: 0; }
@@ -522,16 +578,26 @@ button:disabled:hover { transform: none; }
   .sidebar--collapsed .sidebar-footer { padding: 16px 20px 20px; }
   .sidebar--collapsed .onboarding-restart { padding: 0 10px; justify-content: flex-start; font-size: 9.5px; }
   .sidebar-collapse { display: none; }
-  .nav-backdrop { position: fixed; z-index: 25; inset: 0; display: block; background: rgba(23,23,20,.48); backdrop-filter: blur(2px); }
-  .mobile-menu { width: 34px; min-height: 34px; padding: 8px; display: flex; flex-direction: column; gap: 4px; border: 0; background: transparent; }
-  .mobile-menu:hover { background: var(--surface-soft); transform: none; }
+  .nav-backdrop { position: fixed; z-index: 25; inset: 0; display: block; touch-action: none; background: rgba(23,23,20,.48); backdrop-filter: blur(2px); }
+  .mobile-menu { width: 40px; min-height: 40px; margin-left: -4px; padding: 8px; display: flex; flex-direction: column; gap: 4px; border: 0; background: transparent; }
+  .mobile-menu:hover { background: var(--surface-soft); }
   .mobile-menu span { width: 17px; height: 1.5px; background: var(--text); }
-  .mobile-close { width: 30px; min-height: 30px; padding: 0; display: grid; place-items: center; border: 1px solid var(--ink); border-radius: 50%; background: transparent; color: var(--ink); font-size: 20px; }
+  .mobile-close { width: 40px; min-height: 40px; padding: 0; display: grid; place-items: center; border: 1px solid var(--ink); border-radius: 50%; background: transparent; color: var(--ink); font-size: 20px; }
   .main { padding: 28px 24px 48px; }
 }
 
+/* Auch auf Tablets und im Querformat müssen Eingaben lesbar bleiben.
+   Die kompakten Desktop-Stile setzen teilweise sehr kleine Schriftgrößen. */
+@media (max-width: 760px), (any-pointer: coarse) {
+  .app-shell :is(input:not([type=hidden], [type=checkbox], [type=radio], [type=file]), textarea, select):not(.djs-container *) {
+    font-size: max(1rem, 16px) !important;
+  }
+}
+
 @media (max-width: 640px) {
-  .topbar { height: 62px; padding: 0 16px; }
+  html { --topbar-height: 62px; }
+  .topbar { padding: 0 16px; }
+  .topbar--expired .topbar-left > div { display: none; }
   .breadcrumb, .topbar-link { display: none; }
   .main { padding: 24px 16px 40px; }
   .page-head { align-items: flex-start; flex-direction: column; margin-bottom: 22px; }

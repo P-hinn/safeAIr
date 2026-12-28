@@ -1,11 +1,11 @@
 import ELK, { type ElkNode } from 'elkjs/lib/elk-api.js'
 import workerUrl from 'elkjs/lib/elk-worker.min.js?url'
 import {
-  arrangeLane, directChildren as children, elementsByLocalName as all,
-  nodeNames, parseNumber, processPlanes, sequencePath, type Bounds
+  directChildren as children, bpmnElements as all, DI_NS, parseXml,
+  parseNumber, processPlanes, serializeBpmnXml
 } from './bpmn'
-
-const DI_NS = 'http://www.omg.org/spec/DD/20100524/DI'
+import { arrangeLane, sequencePath, type Bounds } from './bpmnGeometry'
+import { nodeNames, subProcessNames } from './bpmnTypes'
 
 // Nur den Graphen mit IDs und Maßen an den lokalen Worker geben. Bei einem
 // Prozesswechsel oder Fehler darf kein Worker im Hintergrund weiterlaufen.
@@ -57,8 +57,8 @@ function position(shape: Element, box: Bounds) {
   }
 }
 
-function route(edge: Element, source: Bounds, target: Bounds) {
-  const points = sequencePath(source, target)
+function route(edge: Element, source: Bounds, target: Bounds, host?: Bounds) {
+  const points = sequencePath(source, target, host)
   for (const waypoint of children(edge, 'waypoint')) waypoint.remove()
   const label = children(edge, 'BPMNLabel')[0]
   for (const [x, y] of points) {
@@ -73,9 +73,9 @@ function route(edge: Element, source: Bounds, target: Bounds) {
 
 export async function layoutBpmnXml(xml: string, processRef: string, signal?: AbortSignal): Promise<string> {
   if (typeof DOMParser === 'undefined') throw new Error('Das BPMN-Layout ist nur im Browser verfügbar.')
-  const document = new DOMParser().parseFromString(xml, 'application/xml')
-  if (all(document, 'parsererror').length) throw new Error('Das BPMN-Dokument ist ungültig.')
-  const process = all(document, 'process').find(item => item.getAttribute('id') === processRef)
+  const document = parseXml(xml)
+  const process = children(document.documentElement, 'process').find(item => item.getAttribute('id') === processRef)
+    ?? [...subProcessNames].flatMap(name => all(document, name)).find(item => item.id === processRef)
   const plane = processPlanes(document).get(processRef)
   if (!process || !plane) throw new Error('Zu diesem Prozess fehlt das Diagramm.')
   const shapes = new Map(children(plane, 'BPMNShape').map(shape => [shape.getAttribute('bpmnElement'), shape]))
@@ -161,10 +161,12 @@ export async function layoutBpmnXml(xml: string, processRef: string, signal?: Ab
     const dy = box.y - old.y
     offsets.set(node.id, { dx, dy })
     position(shape, box)
-    if (node.localName !== 'subProcess') continue
+    if (!subProcessNames.has(node.localName)) continue
     for (const child of node.querySelectorAll('[id]')) {
+      if (child.namespaceURI !== node.namespaceURI) continue
       const item = shapes.get(child.id) ?? edges.get(child.id)
       if (!item) continue
+      offsets.set(child.id, { dx, dy })
       for (const point of [...all(item, 'Bounds'), ...children(item, 'waypoint')]) move(point, dx, dy)
     }
   }
@@ -181,9 +183,11 @@ export async function layoutBpmnXml(xml: string, processRef: string, signal?: Ab
   }
   for (const flow of flows) {
     const edge = edges.get(flow.id)
-    const source = boxes.get(flow.getAttribute('sourceRef') ?? '')
+    const sourceId = flow.getAttribute('sourceRef') ?? ''
+    const source = boxes.get(sourceId)
+    const host = boxes.get(attachments.get(sourceId) ?? '')
     const target = boxes.get(flow.getAttribute('targetRef') ?? '')
-    if (edge && source && target) route(edge, source, target)
+    if (edge && source && target) route(edge, source, target, host)
   }
   // Nachrichten zwischen Pools bleiben am bewegten Schritt angedockt.
   for (const link of [...all(document, 'messageFlow'), ...children(process, 'association')]) {
@@ -195,5 +199,5 @@ export async function layoutBpmnXml(xml: string, processRef: string, signal?: Ab
       if (point && offset) move(point, offset.dx, offset.dy)
     }
   }
-  return new XMLSerializer().serializeToString(document)
+  return serializeBpmnXml(document)
 }

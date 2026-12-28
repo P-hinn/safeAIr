@@ -32,7 +32,7 @@
 .tool-choice { display: inline-flex; gap: 3px; background: var(--surface-soft); border: 1px solid var(--border); padding: 4px; max-width: 100%; }
 .tool-choice button { border-radius: 0; border-color: transparent; background: transparent; color: var(--ink-soft); min-height: 36px; }
 .tool-choice button[aria-pressed=true] { color: var(--acid); background: var(--ink); }
-.tool-choice button:hover { transform: none; border-color: var(--ink); }
+.tool-choice button:hover { border-color: var(--ink); }
 .tool-empty { text-align: center; display: grid; justify-items: center; align-content: center; padding: 28px 8px; gap: 10px; }
 .tool-empty p { max-width: 42ch; }
 .tool-page details > summary { cursor: pointer; font-size: 13px; font-weight: 700; color: var(--ink-soft); line-height: 1.6; }
@@ -47,7 +47,6 @@
   .tool-page .page-head { gap: 16px; }
   .tool-page .page-head > .tool-actions, .tool-page .tool-choice { width: 100%; }
   .tool-choice > * { flex: 1; padding-inline: 8px; }
-  .tool-field input:not([type=checkbox]), .tool-field select, .tool-field textarea, .tool-input { font-size: 16px; }
 }
 .tool-stack > .tool-field { flex: 0 1 auto; }
 .tool-message > * { min-width: 0; overflow-wrap: anywhere; }

@@ -1,4 +1,13 @@
-import { validateSnapshot, type ProcessSnapshot } from '../utils/processBackup'
+import { bindProcessStorage, type StorageProblem } from '../utils/processStorage'
+import { aiToolCatalog, defaultExecutionMode, modelToolIds, piiTools } from '../data/processTools'
+import type { ProcessSnapshot } from '../utils/processBackup'
+import { normalizeStringList } from '../utils/processLists'
+import { dataFlowLabels } from '../utils/choiceLabels'
+import { activityBpmnTypes } from '../utils/bpmnTypes'
+import { complexDemoProcesses, defaultDataFlows, defaultProcesses } from '../data/processExamples'
+import { buildDefaultConnections, normalizeDataFlow, normalizeProcesses } from '../utils/processMigration'
+
+export { aiToolCatalog }
 
 export type RiskLevel = 'low' | 'medium' | 'high'
 export type ProcessStatus = 'active' | 'pilot' | 'planned'
@@ -47,6 +56,8 @@ export interface DataFlow {
   monitoringStatus: DataFlowMonitoringStatus
 }
 
+export type DataFlowPatch = Partial<Omit<DataFlow, 'id' | 'sourceProcessId'>>
+
 export interface WorkflowPosition {
   x: number
   y: number
@@ -74,6 +85,12 @@ export interface AiTool {
 
 export interface ProcessStep {
   id: string
+  parentSubProcessId?: string
+  boundary?: {
+    attachedToRef: string
+    cancelActivity: boolean
+    timer?: { kind: 'timeDate' | 'timeDuration' | 'timeCycle'; value: string }
+  }
   title: string
   description: string
   owner: string
@@ -87,19 +104,6 @@ export interface ProcessStep {
   executionMode: ExecutionMode
   automationPotential: AutomationPotential
   position: WorkflowPosition
-}
-
-export type DataFlowGapType = 'ai_without_input' | 'external_uncontrolled' | 'personal_unprotected' | 'owner_missing' | 'handoff_unclassified'
-
-export interface DataFlowGap {
-  id: string
-  type: DataFlowGapType
-  priority: 'high' | 'medium'
-  processId: string
-  dataFlowId?: string
-  relationId?: string
-  title: string
-  detail: string
 }
 
 export interface BpmnDocument {
@@ -128,6 +132,7 @@ export interface BusinessProcess {
 
 export interface ProcessMapMetrics {
   activities: number
+  governedActivities: number
   automatedActivities: number
   aiActivities: number
   manualActivities: number
@@ -142,448 +147,6 @@ export interface ProcessMapMetrics {
   governanceScore: number
 }
 
-type RawProcessStep = Omit<ProcessStep, 'workflowType' | 'position' | 'bpmnElementType' | 'executionMode' | 'automationPotential'> & {
-  workflowType?: WorkflowNodeType
-  position?: WorkflowPosition
-  bpmnElementType?: string
-  executionMode?: ExecutionMode
-  automationPotential?: AutomationPotential
-  // Read only while migrating the short-lived v4 step-based data-flow model.
-  dataInput?: string
-  dataOutput?: string
-  dataClassification?: DataSensitivity
-  dataBoundary?: 'unknown' | 'internal' | 'approved_external' | 'unapproved_external'
-  guardrailAction?: 'not_defined' | 'log' | 'mask' | 'block'
-}
-
-type RawBusinessProcess = Omit<BusinessProcess, 'steps' | 'connections' | 'landscapeLayer' | 'domain' | 'relations'> & {
-  landscapeLayer?: LandscapeLayer
-  domain?: string
-  relations?: ProcessRelation[]
-  steps: RawProcessStep[]
-  connections?: WorkflowConnection[]
-}
-
-type RawDataFlow = Partial<DataFlow> & Pick<DataFlow, 'id' | 'sourceProcessId'>
-
-export const aiToolCatalog: AiTool[] = [
-  { id: 'gpt-4o', name: 'GPT-4o', vendor: 'OpenAI', category: 'AI-Modell', status: 'active', risk: 'high', color: '#177b65', initials: 'OA' },
-  { id: 'claude', name: 'Claude', vendor: 'Anthropic', category: 'AI-Modell', status: 'pilot', risk: 'high', color: '#c66b3d', initials: 'AN' },
-  { id: 'llama', name: 'Llama 3.2', vendor: 'Ollama', category: 'AI-Modell', status: 'active', risk: 'medium', color: '#5b62c9', initials: 'LL' },
-  { id: 'presidio', name: 'Presidio', vendor: 'Microsoft', category: 'Datenschutz', status: 'active', risk: 'low', color: '#2471d9', initials: 'PR' },
-  { id: 'scrubadub', name: 'Scrubadub', vendor: 'Open Source', category: 'Datenschutz', status: 'active', risk: 'low', color: '#187f98', initials: 'SC' },
-  { id: 'safair-guard', name: 'safAIr Guardrails', vendor: 'safAIr', category: 'Safety', status: 'active', risk: 'low', color: '#246bfd', initials: 'SG' },
-  { id: 'llm-guard', name: 'LLM Guard', vendor: 'Protect AI', category: 'Safety', status: 'planned', risk: 'medium', color: '#6d55bf', initials: 'LG' },
-  { id: 'llama-guard', name: 'Llama Guard 3', vendor: 'Meta', category: 'Moderation', status: 'pilot', risk: 'medium', color: '#ca4e6a', initials: 'MG' },
-  { id: 'promptfoo', name: 'Promptfoo', vendor: 'Open Source', category: 'Testing', status: 'active', risk: 'low', color: '#b06c13', initials: 'PF' },
-  { id: 'garak', name: 'Garak', vendor: 'NVIDIA', category: 'Testing', status: 'planned', risk: 'low', color: '#5d7d32', initials: 'GK' }
-]
-
-const defaultProcesses: RawBusinessProcess[] = [
-  {
-    id: 'customer-service',
-    name: 'KI-gestützter Kundenservice',
-    description: 'Vom Eingang einer Kundenanfrage bis zur qualitätsgesicherten Antwort.',
-    owner: 'Leitung Customer Operations',
-    status: 'active',
-    maturity: 82,
-    volume: '12.400 Vorgänge / Monat',
-    landscapeLayer: 'core',
-    domain: 'Customer Operations',
-    relations: [],
-    steps: [
-      {
-        id: 'cs-intake',
-        title: 'Anfrage erfassen',
-        description: 'Eingehende Anfragen aus E-Mail, Chat und Portal werden zentral aufgenommen.',
-        owner: 'Service Desk',
-        department: 'Customer Service',
-        risk: 'low',
-        toolIds: ['presidio'],
-        humanApproval: false,
-        control: 'PII wird vor der Weiterverarbeitung automatisch maskiert.'
-      },
-      {
-        id: 'cs-classify',
-        title: 'Anliegen klassifizieren',
-        description: 'Thema, Dringlichkeit und zuständige Facheinheit werden automatisch erkannt.',
-        owner: 'Service Automation',
-        department: 'Operations',
-        risk: 'medium',
-        toolIds: ['llama', 'safair-guard'],
-        humanApproval: false,
-        control: 'Guardrails blockieren Prompt Injection und unerlaubte Inhalte.'
-      },
-      {
-        id: 'cs-draft',
-        title: 'Antwort entwerfen',
-        description: 'Ein Sprachmodell erstellt auf Basis freigegebener Wissensquellen einen Antwortvorschlag.',
-        owner: 'Customer Operations',
-        department: 'Customer Service',
-        risk: 'high',
-        toolIds: ['gpt-4o', 'safair-guard'],
-        humanApproval: true,
-        control: 'Antworten werden auf Richtlinienverstöße und Halluzinationsrisiken geprüft.'
-      },
-      {
-        id: 'cs-approve',
-        title: 'Freigabe & Versand',
-        description: 'Kritische Antworten werden fachlich geprüft, freigegeben und revisionssicher versendet.',
-        owner: 'Teamleitung Service',
-        department: 'Customer Service',
-        risk: 'high',
-        toolIds: ['llama-guard'],
-        humanApproval: true,
-        control: 'Vier-Augen-Freigabe bei Beschwerden und regulatorisch relevanten Aussagen.'
-      },
-      {
-        id: 'cs-monitor',
-        title: 'Qualität überwachen',
-        description: 'Qualität, Sicherheitsvorfälle und Kundenzufriedenheit werden laufend ausgewertet.',
-        owner: 'AI Governance',
-        department: 'Risk & Compliance',
-        risk: 'medium',
-        toolIds: ['promptfoo'],
-        humanApproval: false,
-        control: 'Monatliche Stichproben und automatisierte Regressionstests.'
-      }
-    ]
-  },
-  {
-    id: 'recruiting',
-    name: 'Bewerbermanagement',
-    description: 'Unterstützte Sichtung und Kommunikation im Recruiting – mit Human-in-the-Loop.',
-    owner: 'Head of People & Culture',
-    status: 'pilot',
-    maturity: 61,
-    volume: '850 Bewerbungen / Quartal',
-    landscapeLayer: 'support',
-    domain: 'People & Culture',
-    relations: [
-      { id: 'hr-to-cs-capacity', targetId: 'customer-service', type: 'support', label: 'Rollen, Skills und Kapazitäten' }
-    ],
-    steps: [
-      {
-        id: 'hr-receive',
-        title: 'Bewerbung empfangen',
-        description: 'Unterlagen werden erfasst und personenbezogene Daten klassifiziert.',
-        owner: 'Talent Acquisition',
-        department: 'People & Culture',
-        risk: 'medium',
-        toolIds: ['presidio'],
-        humanApproval: false,
-        control: 'Zugriff nur für berechtigte Recruiting-Rollen.'
-      },
-      {
-        id: 'hr-screen',
-        title: 'Unterlagen strukturieren',
-        description: 'Qualifikationen werden extrahiert und für Recruiter strukturiert dargestellt.',
-        owner: 'Talent Acquisition',
-        department: 'People & Culture',
-        risk: 'high',
-        toolIds: ['claude', 'safair-guard'],
-        humanApproval: true,
-        control: 'Keine automatisierte Auswahlentscheidung; Bias-Prüfung im Pilotbetrieb.'
-      },
-      {
-        id: 'hr-review',
-        title: 'Fachliche Bewertung',
-        description: 'Recruiting und Fachbereich bewerten die Unterlagen eigenständig.',
-        owner: 'Hiring Manager',
-        department: 'Fachbereich',
-        risk: 'high',
-        toolIds: [],
-        humanApproval: true,
-        control: 'Entscheidung und Begründung verbleiben vollständig beim Menschen.'
-      },
-      {
-        id: 'hr-comms',
-        title: 'Kommunikation',
-        description: 'Individuelle Einladungen und Status-Updates werden vorbereitet.',
-        owner: 'Recruiting Operations',
-        department: 'People & Culture',
-        risk: 'medium',
-        toolIds: ['gpt-4o', 'safair-guard'],
-        humanApproval: true,
-        control: 'Versand ausschließlich nach manueller Prüfung.'
-      }
-    ]
-  },
-  {
-    id: 'marketing-content',
-    name: 'Marketing Content Creation',
-    description: 'Ideation, Erstellung und Freigabe von markenkonformen Marketing-Inhalten.',
-    owner: 'CMO / Brand Management',
-    status: 'active',
-    maturity: 74,
-    volume: '320 Assets / Monat',
-    landscapeLayer: 'core',
-    domain: 'Marketing & Vertrieb',
-    relations: [
-      { id: 'marketing-to-cs-handoff', targetId: 'customer-service', type: 'handoff', label: 'Kampagnen erzeugen Kundenkontakte' }
-    ],
-    steps: [
-      {
-        id: 'mk-brief',
-        title: 'Briefing erstellen',
-        description: 'Ziele, Zielgruppe, Kanäle und rechtliche Rahmenbedingungen werden definiert.',
-        owner: 'Campaign Lead',
-        department: 'Marketing',
-        risk: 'low',
-        toolIds: [],
-        humanApproval: true,
-        control: 'Verbindliche Briefing-Vorlage mit Pflichtfeldern.'
-      },
-      {
-        id: 'mk-create',
-        title: 'Content generieren',
-        description: 'Textvarianten werden auf Basis des freigegebenen Briefings erzeugt.',
-        owner: 'Content Studio',
-        department: 'Marketing',
-        risk: 'medium',
-        toolIds: ['gpt-4o', 'safair-guard'],
-        humanApproval: false,
-        control: 'Marken- und Inhaltsrichtlinien werden als Guardrails angewendet.'
-      },
-      {
-        id: 'mk-review',
-        title: 'Brand & Legal Review',
-        description: 'Inhalte werden auf Markenfit, Claims, Urheberrecht und Compliance geprüft.',
-        owner: 'Brand & Legal',
-        department: 'Marketing / Legal',
-        risk: 'high',
-        toolIds: ['llama-guard'],
-        humanApproval: true,
-        control: 'Verbindliche Freigabe durch Brand oder Legal je nach Kampagnentyp.'
-      },
-      {
-        id: 'mk-test',
-        title: 'Qualität testen',
-        description: 'Prompts und Outputs werden vor Rollout gegen bekannte Risiken getestet.',
-        owner: 'AI Governance',
-        department: 'Risk & Compliance',
-        risk: 'medium',
-        toolIds: ['promptfoo'],
-        humanApproval: false,
-        control: 'Regressionstest vor Änderungen an Modellen oder System-Prompts.'
-      },
-      {
-        id: 'mk-publish',
-        title: 'Veröffentlichen',
-        description: 'Freigegebene Assets werden ausgespielt und ihre Performance überwacht.',
-        owner: 'Channel Manager',
-        department: 'Marketing',
-        risk: 'medium',
-        toolIds: [],
-        humanApproval: true,
-        control: 'Freigabeprotokoll und versionierte Ablage der finalen Assets.'
-      }
-    ]
-  },
-  {
-    id: 'ai-governance',
-    name: 'AI Governance & Risikosteuerung',
-    description: 'Unternehmensweite Steuerung von KI-Risiken, Freigaben, Kontrollen und Wirksamkeitsnachweisen.',
-    owner: 'Chief Risk & AI Governance Officer',
-    status: 'active',
-    maturity: 69,
-    volume: 'Unternehmensweiter Steuerungsprozess',
-    landscapeLayer: 'management',
-    domain: 'Governance, Risk & Compliance',
-    relations: [
-      { id: 'gov-to-cs-controls', targetId: 'customer-service', type: 'governance', label: 'Risikokontrollen und Freigaberahmen' },
-      { id: 'gov-to-marketing-controls', targetId: 'marketing-content', type: 'governance', label: 'Policy- und Kontrollvorgaben' },
-      { id: 'gov-to-recruiting-controls', targetId: 'recruiting', type: 'governance', label: 'Bias-, Datenschutz- und Freigabekontrollen' }
-    ],
-    steps: [
-      {
-        id: 'gov-intake',
-        title: 'AI Use Case registrieren',
-        description: 'Neue KI-Anwendungen werden mit Zweck, Owner, Daten und betroffenen Prozessen erfasst.',
-        owner: 'AI Governance Office',
-        department: 'Risk & Compliance',
-        risk: 'medium',
-        toolIds: [],
-        humanApproval: true,
-        control: 'Verbindlicher Intake vor Pilot- oder Produktivbetrieb.'
-      },
-      {
-        id: 'gov-assess',
-        title: 'Risiko klassifizieren',
-        description: 'Auswirkungen, Datenrisiken, Modellrisiken und regulatorische Anforderungen werden bewertet.',
-        owner: 'AI Risk Management',
-        department: 'Risk & Compliance',
-        risk: 'high',
-        toolIds: ['safair-guard'],
-        humanApproval: true,
-        control: 'Dokumentierte Risikoklasse und verbindlicher Kontrollkatalog.'
-      },
-      {
-        id: 'gov-approve',
-        title: 'Go-Live freigeben',
-        description: 'Kontrollnachweise werden geprüft und der Einsatz freigegeben oder zurückgewiesen.',
-        owner: 'AI Governance Board',
-        department: 'Management',
-        risk: 'high',
-        toolIds: [],
-        humanApproval: true,
-        control: 'Formelle Freigabe mit dokumentierten Auflagen.'
-      },
-      {
-        id: 'gov-monitor',
-        title: 'Portfolio überwachen',
-        description: 'Risiken, Vorfälle, Kontrollen und Modelländerungen werden über alle Prozesse verfolgt.',
-        owner: 'AI Governance Office',
-        department: 'Risk & Compliance',
-        risk: 'medium',
-        toolIds: ['promptfoo', 'garak'],
-        humanApproval: false,
-        control: 'Quartalsweises Management-Reporting und anlassbezogene Neubewertung.'
-      }
-    ]
-  }
-]
-
-const defaultDataFlows: DataFlow[] = [
-  {
-    id: 'flow-cs-crm-input',
-    label: 'Kundenanfrage für Klassifizierung',
-    sourceProcessId: 'customer-service',
-    sourceStepId: 'cs-classify',
-    sourceSystem: 'CRM / Service-Postfach',
-    targetSystem: 'Interner Llama-Service',
-    aiToolId: 'llama',
-    dataCategories: ['Kundennachricht', 'Kontaktinformationen'],
-    sensitivity: 'personal',
-    direction: 'inbound',
-    aiRole: 'ai_input',
-    isExternal: false,
-    owner: 'Customer Operations',
-    controlStatus: 'covered',
-    controlNote: 'PII-Redaktion vor der Klassifizierung aktiv.',
-    linkedPolicyIds: ['nur-pii'],
-    linkedGuardrailIds: ['presidio', 'safair-guard'],
-    monitoringStatus: 'expected'
-  },
-  {
-    id: 'flow-cs-llm-draft',
-    label: 'Antwortentwurf über externes LLM',
-    sourceProcessId: 'customer-service',
-    sourceStepId: 'cs-draft',
-    sourceSystem: 'Service Console',
-    targetSystem: 'OpenAI API',
-    aiToolId: 'gpt-4o',
-    dataCategories: ['Maskierte Kundennachricht', 'Freigegebene Wissensartikel'],
-    sensitivity: 'personal',
-    direction: 'outbound',
-    aiRole: 'ai_input',
-    isExternal: true,
-    owner: 'Customer Operations',
-    controlStatus: 'review_required',
-    controlNote: 'PII-Redaktion aktiv; Wirksamkeit des Human Reviews noch bestätigen.',
-    linkedPolicyIds: ['strikt'],
-    linkedGuardrailIds: ['presidio', 'safair-guard'],
-    monitoringStatus: 'expected'
-  },
-  {
-    id: 'flow-marketing-generation',
-    label: 'Kampagnenbriefing an freigegebenes AI-Tool',
-    sourceProcessId: 'marketing-content',
-    sourceStepId: 'mk-create',
-    sourceSystem: 'Campaign Workspace',
-    targetSystem: 'OpenAI API',
-    aiToolId: 'gpt-4o',
-    dataCategories: ['Kampagnenbriefing', 'Markenrichtlinien'],
-    sensitivity: 'internal',
-    direction: 'outbound',
-    aiRole: 'ai_input',
-    isExternal: true,
-    owner: 'Content Studio',
-    controlStatus: 'covered',
-    controlNote: 'Tool-Allowlist und verpflichtende Output-Freigabe aktiv.',
-    linkedPolicyIds: ['standard'],
-    linkedGuardrailIds: ['safair-guard', 'llama-guard'],
-    monitoringStatus: 'expected'
-  },
-  {
-    id: 'flow-recruiting-screening',
-    label: 'Bewerberprofil für AI-Screening',
-    sourceProcessId: 'recruiting',
-    sourceStepId: 'hr-screen',
-    sourceSystem: 'Applicant Tracking System',
-    targetSystem: 'Anthropic API',
-    aiToolId: 'claude',
-    dataCategories: ['Bewerberprofil', 'Lebenslauf'],
-    sensitivity: 'personal',
-    direction: 'outbound',
-    aiRole: 'ai_input',
-    isExternal: true,
-    owner: 'Talent Acquisition',
-    controlStatus: 'review_required',
-    controlNote: 'Keine automatische Auswahlentscheidung; PII-Schutz muss noch verknüpft werden.',
-    linkedPolicyIds: ['strikt'],
-    linkedGuardrailIds: ['safair-guard'],
-    monitoringStatus: 'not_connected'
-  },
-  {
-    id: 'flow-cs-governance-reporting',
-    label: 'Qualitäts- und Vorfalldaten',
-    sourceProcessId: 'customer-service',
-    targetProcessId: 'ai-governance',
-    sourceStepId: 'cs-monitor',
-    sourceSystem: 'Service Monitoring',
-    targetSystem: 'Governance Workspace',
-    dataCategories: ['Qualitätsmetriken', 'Sicherheitsvorfälle'],
-    sensitivity: 'internal',
-    direction: 'internal',
-    aiRole: 'training_or_evaluation',
-    isExternal: false,
-    owner: 'AI Governance',
-    controlStatus: 'covered',
-    controlNote: 'Nur aggregierte Qualitäts- und Vorfalldaten werden übertragen.',
-    linkedPolicyIds: ['standard'],
-    linkedGuardrailIds: ['promptfoo'],
-    monitoringStatus: 'expected'
-  }
-]
-
-const defaultRelations = new Map(defaultProcesses.map((process) => [process.id, process.relations ?? []]))
-const modelToolIds = new Set(['gpt-4o', 'claude', 'llama'])
-const automatedBpmnTypes = new Set(['bpmn:ServiceTask', 'bpmn:ScriptTask', 'bpmn:BusinessRuleTask'])
-const activityBpmnTypes = new Set([
-  'bpmn:Task', 'bpmn:UserTask', 'bpmn:ManualTask', 'bpmn:ServiceTask', 'bpmn:ScriptTask',
-  'bpmn:BusinessRuleTask', 'bpmn:SendTask', 'bpmn:ReceiveTask', 'bpmn:SubProcess', 'bpmn:CallActivity'
-])
-
-function inferWorkflowType(step: RawProcessStep, index: number, length: number): WorkflowNodeType {
-  if (step.workflowType) return step.workflowType
-  if (step.id === 'cs-approve') return 'decision'
-  if (index === 0) return 'trigger'
-  if (index === length - 1) return 'end'
-  if (step.risk === 'high' && step.humanApproval) return 'approval'
-  if (step.toolIds.some((id) => modelToolIds.has(id))) return 'ai'
-  return 'task'
-}
-
-function inferBpmnElementType(step: RawProcessStep, workflowType: WorkflowNodeType): string {
-  if (step.bpmnElementType) return step.bpmnElementType.startsWith('bpmn:')
-    ? step.bpmnElementType
-    : `bpmn:${step.bpmnElementType.charAt(0).toUpperCase()}${step.bpmnElementType.slice(1)}`
-  if (workflowType === 'trigger') return 'bpmn:StartEvent'
-  if (workflowType === 'end') return 'bpmn:EndEvent'
-  if (workflowType === 'decision') return 'bpmn:ExclusiveGateway'
-  if (workflowType === 'approval') return 'bpmn:UserTask'
-  if (workflowType === 'ai') return 'bpmn:ServiceTask'
-  return 'bpmn:Task'
-}
-
-function inferExecutionMode(step: RawProcessStep, bpmnElementType: string): ExecutionMode {
-  if (step.executionMode) return step.executionMode
-  if (step.toolIds.some((id) => modelToolIds.has(id))) return 'ai_assisted'
-  if (automatedBpmnTypes.has(bpmnElementType)) return 'rule_automated'
-  return 'manual'
-}
-
 export function synchronizeExecutionModeForModelTool(step: ProcessStep, changedToolId: string) {
   if (!modelToolIds.has(changedToolId)) return
   const hasAssignedModel = step.toolIds.some((id) => modelToolIds.has(id))
@@ -592,164 +155,13 @@ export function synchronizeExecutionModeForModelTool(step: ProcessStep, changedT
     return
   }
   if (step.executionMode === 'ai_assisted' || step.executionMode === 'ai_autonomous') {
-    step.executionMode = automatedBpmnTypes.has(step.bpmnElementType) ? 'rule_automated' : 'manual'
+    step.executionMode = defaultExecutionMode(step.bpmnElementType, step.toolIds)
   }
 }
 
-function inferAutomationPotential(step: RawProcessStep, executionMode: ExecutionMode): AutomationPotential {
-  if (step.automationPotential) return step.automationPotential
-  return executionMode === 'manual' ? 'partial' : 'full'
-}
-
-function buildDefaultConnections(processId: string, steps: ProcessStep[]): WorkflowConnection[] {
-  const linear: WorkflowConnection[] = []
-  steps.slice(0, -1).forEach((step, index) => {
-    const next = steps[index + 1]
-    if (!next) return
-    linear.push({
-      id: `${processId}-edge-${step.id}-${next.id}`,
-      source: step.id,
-      target: next.id,
-      condition: 'always'
-    })
-  })
-
-  if (processId !== 'customer-service') return linear
-
-  const decisionIndex = steps.findIndex((step) => step.id === 'cs-approve')
-  if (decisionIndex < 1 || decisionIndex >= steps.length - 1) return linear
-
-  const beforeDecision = steps[decisionIndex - 1]
-  const decision = steps[decisionIndex]
-  const afterDecision = steps[decisionIndex + 1]
-  if (!beforeDecision || !decision || !afterDecision) return linear
-  return [
-    ...linear.filter((edge) => edge.source !== decision.id),
-    {
-      id: `${processId}-edge-${decision.id}-yes`,
-      source: decision.id,
-      target: afterDecision.id,
-      sourceHandle: 'yes',
-      label: 'Freigeben',
-      condition: 'yes'
-    },
-    {
-      id: `${processId}-edge-${decision.id}-no`,
-      source: decision.id,
-      target: beforeDecision.id,
-      sourceHandle: 'no',
-      label: 'Überarbeiten',
-      condition: 'no'
-    }
-  ]
-}
-
-function normalizeProcesses(input: RawBusinessProcess[]): BusinessProcess[] {
-  return input.map((rawProcess) => {
-    const steps: ProcessStep[] = rawProcess.steps.map((rawStep, index) => {
-      const { dataInput: _dataInput, dataOutput: _dataOutput, dataClassification: _dataClassification, dataBoundary: _dataBoundary, guardrailAction: _guardrailAction, ...baseStep } = rawStep
-      const workflowType = inferWorkflowType(rawStep, index, rawProcess.steps.length)
-      const bpmnElementType = inferBpmnElementType(rawStep, workflowType)
-      const executionMode = inferExecutionMode(rawStep, bpmnElementType)
-      return {
-        ...baseStep,
-        workflowType,
-        bpmnElementType,
-        executionMode,
-        automationPotential: inferAutomationPotential(rawStep, executionMode),
-        position: rawStep.position ?? { x: 70 + index * 270, y: 150 }
-      }
-    })
-    const stepIds = new Set(steps.map((step) => step.id))
-    const storedConnections = (rawProcess.connections ?? []).filter((edge) => stepIds.has(edge.source) && stepIds.has(edge.target))
-
-    return {
-      ...rawProcess,
-      landscapeLayer: rawProcess.landscapeLayer ?? 'core',
-      domain: rawProcess.domain ?? 'Geschäftsprozesse',
-      relations: (rawProcess.relations ?? defaultRelations.get(rawProcess.id) ?? []).filter((relation) => relation.type !== 'data').map((relation, index) => ({
-        ...relation,
-        id: relation.id || `${rawProcess.id}-relation-${index + 1}`
-      })),
-      steps,
-      connections: rawProcess.connections !== undefined
-        ? storedConnections.map((edge) => ({ ...edge, condition: edge.condition ?? 'always' }))
-        : buildDefaultConnections(rawProcess.id, steps)
-    }
-  })
-}
-
-const complexCatalog: Array<{ layer: LandscapeLayer; names: string[]; domains: string[] }> = [
-  {
-    layer: 'management',
-    names: ['Strategie & Zielsystem', 'Unternehmenssteuerung', 'Governance & Risikomanagement'],
-    domains: ['Strategie', 'Finanzen', 'Governance']
-  },
-  {
-    layer: 'core',
-    names: ['Markt verstehen', 'Produkte entwickeln', 'Angebote erstellen', 'Vertrieb steuern', 'Aufträge abwickeln', 'Leistung erbringen', 'Kunden betreuen', 'Qualität sichern', 'Service liefern', 'Kunden binden'],
-    domains: ['Markt & Portfolio', 'Produkt', 'Vertrieb', 'Vertrieb', 'Operations', 'Operations', 'Customer Experience', 'Qualität', 'Service', 'Customer Experience']
-  },
-  {
-    layer: 'support',
-    names: ['Personal planen', 'Talente gewinnen', 'Mitarbeitende entwickeln', 'Finanzen planen', 'Abschlüsse erstellen', 'Einkauf steuern', 'Lieferanten managen', 'IT-Services betreiben', 'Informationssicherheit', 'Datenplattform betreiben', 'Recht beraten', 'Compliance überwachen', 'Gebäude betreiben', 'Kommunikation steuern', 'Wissen managen', 'Innovation fördern', 'Projektportfolio steuern', 'Nachhaltigkeit berichten', 'Datenschutz sicherstellen', 'Business Continuity'],
-    domains: ['People', 'People', 'People', 'Finance', 'Finance', 'Procurement', 'Procurement', 'IT', 'IT', 'Data', 'Legal', 'Compliance', 'Facilities', 'Communications', 'Knowledge', 'Innovation', 'PMO', 'ESG', 'Privacy', 'Resilience']
-  }
-]
-
-function complexDemoProcesses(): RawBusinessProcess[] {
-  const flat = complexCatalog.flatMap((group) => group.names.map((name, index) => ({
-    name,
-    domain: group.domains[index] ?? group.domains[0] ?? 'Unternehmen',
-    layer: group.layer
-  })))
-  return flat.map((entry, processIndex) => {
-    const id = `demo-${entry.layer}-${processIndex + 1}`
-    const executionModes: ExecutionMode[] = ['manual', 'rule_automated', 'ai_assisted', 'ai_autonomous']
-    const mode = executionModes[processIndex % executionModes.length] ?? 'manual'
-    const target = flat[(processIndex + 1) % flat.length]
-    const targetId = `demo-${target?.layer ?? 'core'}-${((processIndex + 1) % flat.length) + 1}`
-    return {
-      id,
-      name: entry.name,
-      description: `Realistischer Demo-Prozess für ${entry.domain} mit getrennten Automatisierungs- und KI-Kennzahlen.`,
-      owner: `Leitung ${entry.domain}`,
-      status: processIndex % 7 === 0 ? 'pilot' : processIndex % 11 === 0 ? 'planned' : 'active',
-      maturity: 45 + ((processIndex * 7) % 51),
-      volume: `${350 + processIndex * 125} Vorgänge / Monat`,
-      landscapeLayer: entry.layer,
-      domain: entry.domain,
-      relations: target ? [{
-        id: `${id}-relation`,
-        targetId,
-        type: entry.layer === 'management' ? 'governance' : entry.layer === 'support' ? 'support' : 'handoff',
-        label: entry.layer === 'management' ? 'Steuerungsvorgabe' : 'Definierte Übergabe'
-      }] : [],
-      steps: [
-        {
-          id: `${id}-start`, title: 'Bedarf eingegangen', description: 'Der Prozess wird durch einen dokumentierten Bedarf ausgelöst.', owner: `Team ${entry.domain}`, department: entry.domain,
-          risk: 'low', toolIds: [], humanApproval: false, control: 'Vollständigkeit beim Eingang prüfen.', workflowType: 'trigger', bpmnElementType: 'bpmn:StartEvent', executionMode: 'manual', automationPotential: 'none'
-        },
-        {
-          id: `${id}-prepare`, title: 'Vorgang vorbereiten', description: 'Daten und fachliche Voraussetzungen werden geprüft und aufbereitet.', owner: `Team ${entry.domain}`, department: entry.domain,
-          risk: processIndex % 3 === 0 ? 'high' : 'medium', toolIds: mode.startsWith('ai_') ? ['safair-guard'] : [], humanApproval: mode === 'ai_autonomous', control: 'Plausibilitäts- und Berechtigungsprüfung.', workflowType: mode.startsWith('ai_') ? 'ai' : 'task', bpmnElementType: mode === 'rule_automated' ? 'bpmn:BusinessRuleTask' : mode.startsWith('ai_') ? 'bpmn:ServiceTask' : 'bpmn:Task', executionMode: mode, automationPotential: mode === 'manual' ? (processIndex % 2 ? 'partial' : 'full') : 'full'
-        },
-        {
-          id: `${id}-decide`, title: 'Ergebnis prüfen', description: 'Ergebnis, Risiken und erforderliche Freigaben werden bewertet.', owner: `Process Owner ${entry.domain}`, department: entry.domain,
-          risk: 'high', toolIds: mode.startsWith('ai_') ? ['gpt-4o'] : [], humanApproval: true, control: 'Vier-Augen-Prüfung bei wesentlichen Entscheidungen.', workflowType: 'approval', bpmnElementType: 'bpmn:UserTask', executionMode: mode === 'ai_autonomous' ? 'ai_assisted' : 'manual', automationPotential: 'partial'
-        },
-        {
-          id: `${id}-end`, title: 'Ergebnis übergeben', description: 'Das freigegebene Ergebnis wird nachvollziehbar übergeben.', owner: `Team ${entry.domain}`, department: entry.domain,
-          risk: 'low', toolIds: [], humanApproval: false, control: 'Übergabe und Abschluss protokollieren.', workflowType: 'end', bpmnElementType: 'bpmn:EndEvent', executionMode: 'manual', automationPotential: 'none'
-        }
-      ]
-    }
-  })
-}
-
-const cloneDefaults = () => normalizeProcesses(JSON.parse(JSON.stringify(defaultProcesses)) as RawBusinessProcess[])
-const cloneComplexDemo = () => normalizeProcesses(complexDemoProcesses())
-const cloneDefaultDataFlows = () => JSON.parse(JSON.stringify(defaultDataFlows)) as DataFlow[]
+export const createDefaultProcesses = () => normalizeProcesses(structuredClone(defaultProcesses))
+export const createComplexDemoProcesses = () => normalizeProcesses(complexDemoProcesses())
+export const createDefaultDataFlows = () => structuredClone(defaultDataFlows)
 
 function complexDemoDataFlows(processes: BusinessProcess[]): DataFlow[] {
   return processes.flatMap((process, index) => {
@@ -779,111 +191,6 @@ function complexDemoDataFlows(processes: BusinessProcess[]): DataFlow[] {
   })
 }
 
-function normalizeStringList(value: unknown): string[] {
-  return Array.isArray(value) ? [...new Set(value.map((item) => String(item).trim()).filter(Boolean))] : []
-}
-
-function normalizeDataFlows(input: RawDataFlow[], processes: BusinessProcess[]): DataFlow[] {
-  const processIds = new Set(processes.map((process) => process.id))
-  return input.flatMap((raw, index) => {
-    if (!raw?.sourceProcessId || !processIds.has(raw.sourceProcessId)) return []
-    const source = processes.find((process) => process.id === raw.sourceProcessId)
-    const sensitivity = ['public', 'internal', 'confidential', 'personal'].includes(String(raw.sensitivity)) ? raw.sensitivity as DataSensitivity : 'unclassified'
-    const direction = ['inbound', 'outbound', 'internal'].includes(String(raw.direction)) ? raw.direction as DataFlowDirection : 'internal'
-    const aiRole = ['ai_input', 'retrieval_context', 'ai_output', 'tool_to_tool', 'training_or_evaluation'].includes(String(raw.aiRole)) ? raw.aiRole as DataFlowAiRole : 'ai_input'
-    const controlStatus = ['covered', 'review_required', 'blocked'].includes(String(raw.controlStatus)) ? raw.controlStatus as DataFlowControlStatus : 'review_required'
-    const monitoringStatus = ['not_connected', 'expected', 'observed', 'deviation'].includes(String(raw.monitoringStatus)) ? raw.monitoringStatus as DataFlowMonitoringStatus : 'not_connected'
-    const targetProcessId = raw.targetProcessId && processIds.has(raw.targetProcessId) ? raw.targetProcessId : undefined
-    const sourceStepId = raw.sourceStepId && source?.steps.some((step) => step.id === raw.sourceStepId) ? raw.sourceStepId : undefined
-    return [{
-      id: raw.id || `data-flow-${index + 1}`,
-      label: raw.label?.trim() || 'Datenfluss',
-      sourceProcessId: raw.sourceProcessId,
-      targetProcessId,
-      sourceStepId,
-      sourceSystem: raw.sourceSystem?.trim() || '',
-      targetSystem: raw.targetSystem?.trim() || '',
-      aiToolId: raw.aiToolId?.trim() || undefined,
-      dataCategories: normalizeStringList(raw.dataCategories),
-      sensitivity,
-      direction,
-      aiRole,
-      isExternal: Boolean(raw.isExternal),
-      owner: raw.owner?.trim() || '',
-      controlStatus,
-      controlNote: raw.controlNote?.trim() || '',
-      linkedPolicyIds: normalizeStringList(raw.linkedPolicyIds),
-      linkedGuardrailIds: normalizeStringList(raw.linkedGuardrailIds),
-      monitoringStatus
-    }]
-  })
-}
-
-function migrateLegacyDataFlows(rawProcesses: RawBusinessProcess[], processes: BusinessProcess[]): DataFlow[] {
-  const migrated: RawDataFlow[] = []
-  for (const rawProcess of rawProcesses) {
-    const process = processes.find((item) => item.id === rawProcess.id)
-    if (!process) continue
-    for (const rawStep of rawProcess.steps) {
-      if (![rawStep.dataInput, rawStep.dataOutput, rawStep.dataClassification, rawStep.dataBoundary, rawStep.guardrailAction].some(Boolean)) continue
-      const step = process.steps.find((item) => item.id === rawStep.id)
-      const external = rawStep.dataBoundary === 'approved_external' || rawStep.dataBoundary === 'unapproved_external'
-      migrated.push({
-        id: `flow-migrated-${rawStep.id}`,
-        label: `${step?.title || rawStep.title}: migrierter Datenstrom`,
-        sourceProcessId: process.id,
-        sourceStepId: rawStep.id,
-        sourceSystem: rawStep.dataInput || '',
-        targetSystem: external ? 'Externer AI-Dienst' : rawStep.dataOutput || 'Internes Zielsystem',
-        aiToolId: rawStep.toolIds.find((id) => modelToolIds.has(id)),
-        dataCategories: [rawStep.dataInput, rawStep.dataOutput].filter(Boolean) as string[],
-        sensitivity: rawStep.dataClassification || 'unclassified',
-        direction: external ? 'outbound' : 'internal',
-        aiRole: 'ai_input',
-        isExternal: external,
-        owner: rawStep.owner,
-        controlStatus: rawStep.guardrailAction === 'not_defined' || !rawStep.guardrailAction ? 'review_required' : 'covered',
-        controlNote: 'Aus der bisherigen schrittbasierten Datenfluss-Dokumentation migriert.',
-        linkedPolicyIds: [],
-        linkedGuardrailIds: rawStep.guardrailAction === 'mask' ? ['presidio'] : rawStep.guardrailAction === 'not_defined' ? [] : ['safair-guard'],
-        monitoringStatus: 'not_connected'
-      })
-    }
-    for (const relation of rawProcess.relations ?? []) {
-      if (relation.type !== 'data') continue
-      migrated.push({
-        id: `flow-migrated-${relation.id}`,
-        label: relation.label || 'Migrierter Prozess-Datenfluss',
-        sourceProcessId: process.id,
-        targetProcessId: relation.targetId,
-        sourceSystem: process.name,
-        targetSystem: processes.find((item) => item.id === relation.targetId)?.name || '',
-        dataCategories: relation.label ? [relation.label] : [],
-        sensitivity: 'unclassified',
-        direction: 'internal',
-        aiRole: 'ai_output',
-        isExternal: false,
-        owner: process.owner,
-        controlStatus: 'review_required',
-        controlNote: 'Aus einer unstrukturierten Datenfluss-Verbindung migriert.',
-        linkedPolicyIds: [],
-        linkedGuardrailIds: [],
-        monitoringStatus: 'not_connected'
-      })
-    }
-  }
-  return normalizeDataFlows(migrated, processes)
-}
-
-export const createDefaultProcesses = () => cloneDefaults()
-export const createComplexDemoProcesses = () => cloneComplexDemo()
-export const createDefaultDataFlows = () => cloneDefaultDataFlows()
-const storageKey = 'safair-process-map-v5'
-const previousStorageKey = 'safair-process-map-v4'
-const olderV3StorageKey = 'safair-process-map-v3'
-const olderStorageKey = 'safair-process-map-v2'
-const legacyStorageKey = 'safair-process-map-v1'
-
 export function isBpmnActivity(step: ProcessStep): boolean {
   return activityBpmnTypes.has(step.bpmnElementType)
 }
@@ -895,8 +202,6 @@ export function isAiDataFlowStep(step: ProcessStep): boolean {
     || step.toolIds.some((id) => modelToolIds.has(id))
   )
 }
-
-const piiTools = new Set(['presidio', 'scrubadub', 'gcp-dlp', 'aws-comprehend'])
 
 export function missingPiiProtection(flow: DataFlow) {
   return flow.sensitivity === 'personal' && !flow.linkedGuardrailIds.some(id => piiTools.has(id))
@@ -916,114 +221,119 @@ export function governanceIssues(step: ProcessStep) {
   return issues
 }
 
-export function dataFlowIssues(flow: DataFlow): string[] {
-  const issues: string[] = []
-  if (!flow.dataCategories.length) issues.push('Datenkategorien fehlen')
-  if (flow.sensitivity === 'unclassified') issues.push('Sensitivität nicht klassifiziert')
-  if (!hasOwner(flow.owner)) issues.push('Owner fehlt')
-  if (!flow.sourceSystem.trim()) issues.push('Quellsystem fehlt')
-  if (!flow.targetSystem.trim() && !flow.targetProcessId) issues.push('Ziel fehlt')
-  if (flow.isExternal && flow.controlStatus === 'review_required') issues.push('Externe Kontrolle prüfen')
-  if (missingPiiProtection(flow)) issues.push('PII-Schutz fehlt')
-  if (flow.controlStatus === 'blocked' && !flow.controlNote.trim()) issues.push('Blockiergrund fehlt')
-  return issues
+export function linksByProcess<T>(items: T[], source: (item: T) => string, target: (item: T) => string | undefined) {
+  const index = new Map<string, T[]>()
+  function add(id: string, item: T) {
+    const list = index.get(id)
+    if (list) list.push(item)
+    else index.set(id, [item])
+  }
+  for (const item of items) {
+    const from = source(item)
+    const to = target(item)
+    add(from, item)
+    if (to && to !== from) add(to, item)
+  }
+  return index
 }
 
-export function analyzeDataFlowGaps(processes: BusinessProcess[], dataFlows: DataFlow[]): DataFlowGap[] {
-  const gaps: DataFlowGap[] = []
-  for (const process of processes) {
-    const isAiProcess = process.steps.some(isAiDataFlowStep)
-    const hasAiInput = dataFlows.some((flow) =>
-      (flow.sourceProcessId === process.id || flow.targetProcessId === process.id)
-      && ['ai_input', 'retrieval_context'].includes(flow.aiRole)
-    )
-    if (isAiProcess && !hasAiInput) gaps.push({
-      id: `gap-ai-input-${process.id}`,
-      type: 'ai_without_input',
-      priority: 'medium',
-      processId: process.id,
-      title: 'AI-Prozess ohne Input-Datenfluss',
-      detail: `${process.name} nutzt KI, hat aber keinen dokumentierten Input oder Retrieval-Kontext.`
-    })
-    for (const relation of process.relations.filter((item) => item.type === 'handoff')) {
-      const transfers = dataFlows.filter(flow => flow.sourceProcessId === process.id && flow.targetProcessId === relation.targetId)
-      if (!transfers.some(flow => flow.sensitivity !== 'unclassified')) gaps.push({
-        id: `gap-handoff-${process.id}-${relation.id}`,
-        type: 'handoff_unclassified',
-        priority: 'medium',
-        processId: process.id,
-        dataFlowId: transfers[0]?.id,
-        relationId: relation.id,
-        title: 'Prozessübergabe ohne klassifizierte Daten',
-        detail: `${relation.label}: Die Übergabe ist fachlich verknüpft, aber noch nicht als Datenfluss klassifiziert.`
-      })
-    }
-  }
+export function flowsByProcess(dataFlows: DataFlow[]) {
+  return linksByProcess(dataFlows, flow => flow.sourceProcessId, flow => flow.targetProcessId)
+}
+
+interface TransferSummary {
+  firstId: string
+  count: number
+  classified: boolean
+}
+
+// Über diese Zuordnung teilen sich Liste, Karte und Lückenanalyse dieselbe
+// fachliche Richtung. Ein Gegenfluss zählt zu einer anderen Übergabe.
+export function indexDataFlowTransfers(dataFlows: DataFlow[]) {
+  const withInput = new Set<string>()
+  const transfers = new Map<string, Map<string, TransferSummary>>()
   for (const flow of dataFlows) {
-    if (flow.isExternal && flow.controlStatus === 'review_required') gaps.push({
-      id: `gap-external-${flow.id}`,
-      type: 'external_uncontrolled',
-      priority: 'high',
-      processId: flow.sourceProcessId,
-      dataFlowId: flow.id,
-      title: 'Externer Datenfluss ohne bestätigte Kontrolle',
-      detail: `${flow.label}: Die Kontrolle für ${flow.targetSystem || 'das externe Ziel'} muss geprüft werden.`
-    })
-    if (missingPiiProtection(flow)) gaps.push({
-      id: `gap-personal-${flow.id}`,
-      type: 'personal_unprotected',
-      priority: 'high',
-      processId: flow.sourceProcessId,
-      dataFlowId: flow.id,
-      title: 'Personenbezogene Daten ohne PII-Schutz',
-      detail: `${flow.label}: Es ist keine PII-Redaktion oder Anonymisierung verknüpft.`
-    })
-    if (!hasOwner(flow.owner)) gaps.push({
-      id: `gap-owner-${flow.id}`,
-      type: 'owner_missing',
-      priority: 'medium',
-      processId: flow.sourceProcessId,
-      dataFlowId: flow.id,
-      title: 'Datenfluss ohne Owner',
-      detail: `${flow.label}: Die Verantwortung ist nicht zugewiesen.`
-    })
+    if (flow.aiRole === 'ai_input' || flow.aiRole === 'retrieval_context') {
+      withInput.add(flow.sourceProcessId)
+      if (flow.targetProcessId) withInput.add(flow.targetProcessId)
+    }
+    const target = flow.targetProcessId
+    if (!target) continue
+    const targets = transfers.get(flow.sourceProcessId) ?? new Map<string, TransferSummary>()
+    const summary = targets.get(target) ?? { firstId: flow.id, count: 0, classified: false }
+    summary.count++
+    if (flow.sensitivity !== 'unclassified') summary.classified = true
+    targets.set(target, summary)
+    transfers.set(flow.sourceProcessId, targets)
   }
-  return gaps.sort((a, b) => (a.priority === b.priority ? 0 : a.priority === 'high' ? -1 : 1) || a.title.localeCompare(b.title, 'de'))
+  return { withInput, transfers }
 }
 
 export function calculateProcessMetrics(input: Array<BusinessProcess | ProcessStep>): ProcessMapMetrics {
-  const steps = input.flatMap((entry) => 'steps' in entry ? entry.steps : [entry]).filter(isBpmnActivity)
-  const automated = steps.filter((step) => step.executionMode !== 'manual')
-  const ai = steps.filter((step) => step.executionMode === 'ai_assisted' || step.executionMode === 'ai_autonomous')
-  const manual = steps.filter((step) => step.executionMode === 'manual')
-  const potential = manual.filter((step) => step.automationPotential === 'partial' || step.automationPotential === 'full')
-  const governed = steps.filter(step => !governanceIssues(step).length)
-  const percent = (part: number, total: number) => total ? Math.round((part / total) * 100) : 0
+  let activities = 0
+  let manualActivities = 0
+  let potentialActivities = 0
+  let aiActivities = 0
+  let aiAutonomousActivities = 0
+  let aiHumanApprovalActivities = 0
+  let governed = 0
+  for (const entry of input) {
+    for (const step of 'steps' in entry ? entry.steps : [entry]) {
+      if (!isBpmnActivity(step)) continue
+      activities++
+      if (!governanceIssues(step).length) governed++
+      if (step.executionMode === 'manual') {
+        manualActivities++
+        if (step.automationPotential === 'partial' || step.automationPotential === 'full') potentialActivities++
+      } else if (step.executionMode === 'ai_assisted' || step.executionMode === 'ai_autonomous') {
+        aiActivities++
+        if (step.executionMode === 'ai_autonomous') aiAutonomousActivities++
+        if (step.humanApproval) aiHumanApprovalActivities++
+      }
+    }
+  }
+  const automatedActivities = activities - manualActivities
+  const percent = (part: number, total: number) => total ? part * 100 / total : 0
   return {
-    activities: steps.length,
-    automatedActivities: automated.length,
-    aiActivities: ai.length,
-    manualActivities: manual.length,
-    potentialActivities: potential.length,
-    aiAutonomousActivities: ai.filter((step) => step.executionMode === 'ai_autonomous').length,
-    aiHumanApprovalActivities: ai.filter((step) => step.humanApproval).length,
-    automationRate: percent(automated.length, steps.length),
-    aiShare: percent(ai.length, steps.length),
-    automationPotential: percent(potential.length, manual.length),
-    aiAutonomy: percent(ai.filter((step) => step.executionMode === 'ai_autonomous').length, ai.length),
-    humanOversight: percent(ai.filter((step) => step.humanApproval).length, ai.length),
-    governanceScore: percent(governed.length, steps.length)
+    activities, governedActivities: governed, automatedActivities, aiActivities, manualActivities, potentialActivities,
+    aiAutonomousActivities, aiHumanApprovalActivities,
+    automationRate: percent(automatedActivities, activities),
+    aiShare: percent(aiActivities, activities),
+    automationPotential: percent(potentialActivities, manualActivities),
+    aiAutonomy: percent(aiAutonomousActivities, aiActivities),
+    humanOversight: percent(aiHumanApprovalActivities, aiActivities),
+    governanceScore: percent(governed, activities)
   }
 }
 
+// Erst bei der Anzeige runden. Ein einzelner fehlender Nachweis darf
+// auch bei Hunderten Aktivitäten nicht als vollständige Abdeckung erscheinen.
+export function metricPercent(value: number, total: number, suffix = '%') {
+  if (!total) return '–'
+  const rounded = Math.round(value)
+  if (rounded === 0 && value > 0) return '<1' + suffix
+  if (rounded === 100 && value < 100) return '>99' + suffix
+  return rounded + suffix
+}
+
+// Gleichzeitige Eingaben und importierte IDs dürfen keine Referenzen verdoppeln.
+function availableId(items: { id: string }[], base: string) {
+  if (!items.some(item => item.id === base)) return base
+  const used = new Set(items.map(item => item.id))
+  let suffix = 2
+  while (used.has(`${base}-${suffix}`)) suffix++
+  return `${base}-${suffix}`
+}
+
 export function useProcessMap() {
-  const processes = useState<BusinessProcess[]>('business-processes', cloneDefaults)
-  const dataFlows = useState<DataFlow[]>('data-flows', cloneDefaultDataFlows)
+  const processes = useState<BusinessProcess[]>('business-processes', createDefaultProcesses)
+  const dataFlows = useState<DataFlow[]>('data-flows', createDefaultDataFlows)
   const bpmnDocuments = useState<BpmnDocument[]>('bpmn-documents', () => [])
   const demoPreset = useState<DemoPreset>('process-demo-preset', () => 'compact')
   const storageLoaded = useState<boolean>('business-processes-loaded', () => false)
+  const savePending = useState<boolean>('process-save-pending', () => false)
 
-  const storageProblem = useState<'unavailable' | 'conflict' | 'invalid' | null>('process-storage-problem', () => null)
+  const storageProblem = useState<StorageProblem>('process-storage-problem', () => null)
   const unreadableMap = useState<string | null>('unreadable-process-map', () => null)
 
   function snapshot(): ProcessSnapshot {
@@ -1037,100 +347,21 @@ export function useProcessMap() {
     demoPreset.value = next.demoPreset
   }
 
-  // Ein einziger Watcher im App-Layout, unabhängig von der Anzahl offener Komponenten.
   function bindStorage() {
-    let lastStored: string | null = null
-    function persist() {
-      if (storageProblem.value === 'invalid' || storageProblem.value === 'conflict') return
-      try {
-        if (localStorage.getItem(storageKey) !== lastStored) {
-          storageProblem.value = 'conflict'
-          return
-        }
-        const content = JSON.stringify(snapshot())
-        if (content !== lastStored) localStorage.setItem(storageKey, content)
-        lastStored = content
-        storageProblem.value = null
-      } catch {
-        storageProblem.value = 'unavailable'
-      }
-    }
-
-    function handleStorageChange(event: StorageEvent) {
-      if ((event.key === storageKey || event.key === null) && event.newValue !== lastStored) storageProblem.value = 'conflict'
-    }
-
-    onMounted(() => {
-      try {
-        lastStored = localStorage.getItem(storageKey)
-        const legacy = lastStored === null
-          ? localStorage.getItem(previousStorageKey) ?? localStorage.getItem(olderV3StorageKey) ?? localStorage.getItem(olderStorageKey) ?? localStorage.getItem(legacyStorageKey)
-          : null
-        const raw = lastStored ?? legacy
-        if (raw !== null) {
-          try {
-            const parsed = JSON.parse(raw)
-            if (legacy !== null) {
-              const oldProcesses = Array.isArray(parsed) ? parsed : parsed.processes
-              const migrated = normalizeProcesses(oldProcesses)
-              replaceSnapshot(validateSnapshot({
-                processes: migrated,
-                dataFlows: parsed.dataFlows === undefined
-                  ? migrateLegacyDataFlows(oldProcesses, migrated)
-                  : normalizeDataFlows(parsed.dataFlows, migrated),
-                bpmnDocuments: parsed.bpmnDocuments ?? [],
-                demoPreset: parsed.demoPreset ?? 'custom'
-              }))
-              persist()
-            } else {
-              replaceSnapshot(validateSnapshot(parsed))
-            }
-          } catch {
-            // Beschädigte Daten nicht durch Beispieldaten überschreiben.
-            unreadableMap.value = raw
-            storageProblem.value = 'invalid'
-          }
-        } else {
-          persist()
-        }
-      } catch {
-        storageProblem.value = 'unavailable'
-      }
-      storageLoaded.value = true
-      window.addEventListener('storage', handleStorageChange)
-      watch([processes, dataFlows, bpmnDocuments, demoPreset], persist, { deep: true })
+    return bindProcessStorage({
+      snapshot, replaceSnapshot, storageLoaded, savePending, storageProblem, unreadableMap
     })
-    onBeforeUnmount(() => window.removeEventListener('storage', handleStorageChange))
   }
 
   function restoreSnapshot(next: ProcessSnapshot) {
     if (storageProblem.value === 'conflict') throw new Error('Die Karte wurde in einem anderen Tab geändert. Lade die Seite neu.')
     // Nur ein ausdrücklich bestätigter Import darf eine unlesbare Karte ersetzen.
-    if (storageProblem.value === 'invalid') {
-      storageProblem.value = null
-      unreadableMap.value = null
-    }
+    if (storageProblem.value === 'invalid') storageProblem.value = null
     replaceSnapshot(next)
   }
 
+  const flowLabels = computed(() => dataFlowLabels(dataFlows.value))
   const metrics = computed(() => calculateProcessMetrics(processes.value))
-  const totalSteps = computed(() => metrics.value.activities)
-  const aiEnabledSteps = computed(() => metrics.value.aiActivities)
-  const coverage = computed(() => metrics.value.aiShare)
-  const dataFlowGaps = computed(() => analyzeDataFlowGaps(processes.value, dataFlows.value))
-  const assignedToolIds = computed(() => new Set(
-    processes.value.flatMap((process) => process.steps.flatMap((step) => step.toolIds))
-  ))
-  const openHighRisks = computed(() => processes.value.flatMap((process) =>
-    process.steps
-      .filter(step => isBpmnActivity(step) && step.risk === 'high' && governanceIssues(step).length)
-      .map((step) => ({ process, step }))
-  ))
-
-  function findTool(id: string) {
-    return aiToolCatalog.find((tool) => tool.id === id)
-  }
-
   function markCustom() {
     demoPreset.value = 'custom'
   }
@@ -1143,26 +374,60 @@ export function useProcessMap() {
     markCustom()
   }
 
+  function validFlowTarget(sourceId: string, patch: DataFlowPatch, current?: DataFlow) {
+    const target = 'targetProcessId' in patch ? patch.targetProcessId : current?.targetProcessId
+    const external = patch.isExternal ?? current?.isExternal
+    if (patch.targetProcessId && (patch.targetProcessId === sourceId ||
+      !processes.value.some(item => item.id === patch.targetProcessId))) return false
+    // Bei Altdaten muss jede Unstimmigkeit einzeln korrigierbar bleiben.
+    if (external && target && (patch.isExternal || patch.targetProcessId)) return false
+    if (external && (patch.direction ?? current?.direction) === 'internal' && (patch.isExternal || patch.direction)) return false
+    return true
+  }
+
   function addDataFlow(input: Omit<DataFlow, 'id'> & { id?: string }) {
-    const baseId = input.id || `data-flow-${Date.now()}`
-    let id = baseId
-    let suffix = 2
-    while (dataFlows.value.some((flow) => flow.id === id)) id = `${baseId}-${suffix++}`
-    const normalized = normalizeDataFlows([{ ...input, id }], processes.value)[0]
-    if (!normalized) return null
+    if (!validFlowTarget(input.sourceProcessId, input)) return null
+    const id = availableId(dataFlows.value, input.id || `data-flow-${Date.now()}`)
+    const source = processes.value.find(process => process.id === input.sourceProcessId)
+    if (!source || (input.sourceStepId && !source.steps.some(step => step.id === input.sourceStepId))) return null
+    const normalized = normalizeDataFlow({ ...input, id })
     dataFlows.value.push(normalized)
     markCustom()
     return normalized
   }
 
-  function updateDataFlow(id: string, patch: Partial<Omit<DataFlow, 'id' | 'sourceProcessId'>>) {
+  // Nur im aktuellen Designer merken. In der Sicherung darf keine
+  // Referenz auf einen bereits entfernten Schritt stehen.
+  const detachedSteps = new WeakMap<DataFlow, string>()
+
+  function updateDataFlow(id: string, patch: DataFlowPatch) {
     const flow = dataFlows.value.find((item) => item.id === id)
     if (!flow) return null
-    const normalized = normalizeDataFlows([{ ...flow, ...patch }], processes.value)[0]
-    if (!normalized) return null
-    Object.assign(flow, normalized)
+    // Nur geänderte Felder anfassen. Während des Tippens dürfen Leerzeichen
+    // und Zeilenumbrüche nicht durch die Import-Normalisierung verloren gehen.
+    const next = { ...patch }
+    if (!validFlowTarget(flow.sourceProcessId, next, flow)) return null
+    if (next.sourceStepId && !processes.value.find(item => item.id === flow.sourceProcessId)?.steps.some(step => step.id === next.sourceStepId)) return null
+    for (const key of ['dataCategories', 'linkedPolicyIds', 'linkedGuardrailIds'] as const) {
+      if (key in next) next[key] = normalizeStringList(next[key])
+    }
+    if ('sourceStepId' in next) detachedSteps.delete(flow)
+    Object.assign(flow, next)
     markCustom()
     return flow
+  }
+
+  function unlinkPolicy(id: string) {
+    if (storageProblem.value) return 0
+    let changed = 0
+    for (const flow of dataFlows.value) {
+      if (!flow.linkedPolicyIds.includes(id)) continue
+      flow.linkedPolicyIds = flow.linkedPolicyIds.filter(policyId => policyId !== id)
+      if (flow.controlStatus === 'covered') flow.controlStatus = 'review_required'
+      changed++
+    }
+    if (changed) markCustom()
+    return changed
   }
 
   function removeDataFlow(id: string) {
@@ -1174,7 +439,7 @@ export function useProcessMap() {
   }
 
   function addProcess(name: string, owner: string, landscapeLayer: LandscapeLayer = 'support', domain = 'Fachbereich') {
-    const id = `process-${Date.now()}`
+    const id = availableId(processes.value, `process-${Date.now()}`)
     const steps: ProcessStep[] = (['trigger', 'task', 'end'] as const).map((type, index) => ({
       id: `${id}-step-${index + 1}`,
       title: { trigger: 'Start', task: 'Erste Aufgabe', end: 'Ende' }[type],
@@ -1200,131 +465,9 @@ export function useProcessMap() {
     return id
   }
 
-  function addStep(process: BusinessProcess) {
-    const previous = process.steps.at(-1)
-    if (previous?.workflowType === 'end') {
-      previous.workflowType = 'task'
-      previous.bpmnElementType = 'bpmn:Task'
-      previous.automationPotential = 'partial'
-    }
-    const step: ProcessStep = {
-      id: `${process.id}-step-${Date.now()}`,
-      title: `Prozessschritt ${process.steps.length + 1}`,
-      description: 'Beschreibung des Prozessschritts ergänzen.',
-      owner: process.owner,
-      department: 'Fachbereich',
-      risk: 'medium',
-      toolIds: [],
-      humanApproval: true,
-      control: 'Kontrollmaßnahme definieren.',
-      workflowType: 'end',
-      bpmnElementType: 'bpmn:EndEvent',
-      executionMode: 'manual',
-      automationPotential: 'none',
-      position: { x: Math.max(80, ...process.steps.map((item) => item.position.x + 270)), y: 160 }
-    }
-    process.steps.push(step)
-    if (previous) addConnection(process, { source: previous.id, target: step.id })
-    markCustom()
-    return step
-  }
-
-  function addWorkflowStep(process: BusinessProcess, workflowType: WorkflowNodeType) {
-    const labels: Record<WorkflowNodeType, string> = {
-      trigger: 'Neuer Auslöser',
-      task: 'Neue Aufgabe',
-      ai: 'KI-Verarbeitung',
-      decision: 'Entscheidung',
-      approval: 'Manuelle Freigabe',
-      end: 'Prozessende'
-    }
-    const id = `${process.id}-${workflowType}-${Date.now()}`
-    const step: ProcessStep = {
-      id,
-      title: labels[workflowType],
-      description: 'Beschreibung und Workflow-Logik für diesen Schritt ergänzen.',
-      owner: process.owner,
-      department: workflowType === 'ai' ? 'AI Operations' : 'Fachbereich',
-      risk: workflowType === 'ai' || workflowType === 'decision' ? 'high' : 'medium',
-      toolIds: [],
-      humanApproval: workflowType === 'approval',
-      control: workflowType === 'approval' ? 'Manuelle Freigabe dokumentieren.' : 'Kontrollmaßnahme definieren.',
-      workflowType,
-      bpmnElementType: inferBpmnElementType({
-        id, title: labels[workflowType], description: '', owner: process.owner, department: '', risk: 'medium', toolIds: [], humanApproval: workflowType === 'approval', control: ''
-      }, workflowType),
-      executionMode: workflowType === 'ai' ? 'ai_assisted' : 'manual',
-      automationPotential: workflowType === 'task' || workflowType === 'approval' ? 'partial' : workflowType === 'ai' ? 'full' : 'none',
-      position: {
-        x: Math.max(80, ...process.steps.map((item) => item.position.x + 270)),
-        y: 140 + (process.steps.length % 3) * 70
-      }
-    }
-    process.steps.push(step)
-    markCustom()
-    return step
-  }
-
-  function addConnection(
-    process: BusinessProcess,
-    connection: { source: string; target: string; sourceHandle?: string | null }
-  ) {
-    if (connection.source === connection.target) return null
-    const duplicate = process.connections.find((edge) =>
-      edge.source === connection.source
-      && edge.target === connection.target
-      && (edge.sourceHandle ?? null) === (connection.sourceHandle ?? null)
-    )
-    if (duplicate) return duplicate
-
-    const condition = connection.sourceHandle === 'yes'
-      ? 'yes'
-      : connection.sourceHandle === 'no'
-        ? 'no'
-        : 'always'
-    const edge: WorkflowConnection = {
-      id: `${process.id}-edge-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      source: connection.source,
-      target: connection.target,
-      sourceHandle: connection.sourceHandle,
-      condition,
-      label: condition === 'yes' ? 'Ja' : condition === 'no' ? 'Nein' : undefined
-    }
-    process.connections.push(edge)
-    markCustom()
-    return edge
-  }
-
-  function removeConnection(process: BusinessProcess, connectionId: string) {
-    const index = process.connections.findIndex((edge) => edge.id === connectionId)
-    if (index >= 0) process.connections.splice(index, 1)
-    markCustom()
-  }
-
-  function removeStep(process: BusinessProcess, stepId: string) {
-    if (process.steps.length <= 1) return false
-    const index = process.steps.findIndex((step) => step.id === stepId)
-    if (index < 0) return false
-    process.steps.splice(index, 1)
-    process.connections = process.connections.filter((edge) => edge.source !== stepId && edge.target !== stepId)
-    dataFlows.value.filter((flow) => flow.sourceProcessId === process.id && flow.sourceStepId === stepId).forEach((flow) => { flow.sourceStepId = undefined })
-    markCustom()
-    return true
-  }
-
-  function updateStepPosition(process: BusinessProcess, stepId: string, position: WorkflowPosition) {
-    const step = process.steps.find((item) => item.id === stepId)
-    if (step) step.position = { x: Math.round(position.x), y: Math.round(position.y) }
-    markCustom()
-  }
-
-  function resetProcesses() {
-    loadDemoPreset('compact')
-  }
-
   function loadDemoPreset(preset: Exclude<DemoPreset, 'custom'>) {
-    processes.value = preset === 'complex' ? cloneComplexDemo() : cloneDefaults()
-    dataFlows.value = preset === 'complex' ? complexDemoDataFlows(processes.value) : cloneDefaultDataFlows()
+    processes.value = preset === 'complex' ? createComplexDemoProcesses() : createDefaultProcesses()
+    dataFlows.value = preset === 'complex' ? complexDemoDataFlows(processes.value) : createDefaultDataFlows()
     bpmnDocuments.value = []
     demoPreset.value = preset
   }
@@ -1358,10 +501,7 @@ export function useProcessMap() {
     const importedDataRelations: { process: BusinessProcess; relation: ProcessRelation }[] = []
     const documentClone = document ? JSON.parse(JSON.stringify(document)) as BpmnDocument : null
     if (documentClone) {
-      let documentId = documentClone.id || `bpmn-document-${Date.now()}`
-      let suffix = 2
-      while (bpmnDocuments.value.some((item) => item.id === documentId)) documentId = `${documentClone.id}-${suffix++}`
-      documentClone.id = documentId
+      documentClone.id = availableId(bpmnDocuments.value, documentClone.id || `bpmn-document-${Date.now()}`)
       documentClone.updatedAt = new Date().toISOString()
       bpmnDocuments.value.push(documentClone)
     }
@@ -1369,7 +509,8 @@ export function useProcessMap() {
       const clone = JSON.parse(JSON.stringify(imported)) as BusinessProcess
       clone.id = remap.get(imported.id)!
       clone.relations = clone.relations.flatMap(relation => {
-        const targetId = remap.get(relation.targetId) ?? relation.targetId
+        // Beim Wiederaufnehmen eines Pools sind seine Ziele bereits Karten-IDs.
+        const targetId = documentClone ? remap.get(relation.targetId) ?? relation.targetId : relation.targetId
         if (!reserved.has(targetId)) return []
         const mapped = { ...relation, targetId }
         if (relation.type !== 'data') return [mapped]
@@ -1403,6 +544,21 @@ export function useProcessMap() {
     return [...remap.values()]
   }
 
+  // Einen neuen oder aus der Karte entfernten Pool im bestehenden Dokument
+  // verknüpfen. Bei mehrfach importierten Dateien sind XML-ID und Karten-ID verschieden.
+  function attachBpmnProcess(document: BpmnDocument, pool: BusinessProcess) {
+    const ref = pool.bpmnProcessRef || pool.id
+    if (!document.processRefs.includes(ref) || !bpmnDocuments.value.includes(document)) return
+    const members = new Map(processes.value.filter(item => item.bpmnDocumentId === document.id)
+      .map(item => [item.bpmnProcessRef || item.id, item.id]))
+    if (members.has(ref)) return members.get(ref)
+    const relations = pool.relations.flatMap(relation => {
+      const targetId = members.get(relation.targetId)
+      return targetId ? [{ ...relation, targetId }] : []
+    })
+    return addImportedProcesses([{ ...pool, bpmnDocumentId: document.id, bpmnProcessRef: ref, relations }])[0]
+  }
+
   function getBpmnDocument(process: BusinessProcess | undefined) {
     if (!process?.bpmnDocumentId) return undefined
     return bpmnDocuments.value.find((document) => document.id === process.bpmnDocumentId)
@@ -1412,7 +568,7 @@ export function useProcessMap() {
     let document = getBpmnDocument(process)
     if (!document) {
       document = {
-        id: `bpmn-document-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: availableId(bpmnDocuments.value, `bpmn-document-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`),
         xml,
         processRefs,
         updatedAt: new Date().toISOString()
@@ -1428,19 +584,29 @@ export function useProcessMap() {
     return document
   }
 
-  function updateProcessesFromDocument(documentId: string, importedProcesses: BusinessProcess[]) {
+  function updateProcessesFromDocument(documentId: string, importedProcesses: BusinessProcess[], replay = false) {
+    const members = new Map(processes.value.filter(process => process.bpmnDocumentId === documentId)
+      .map(process => [process.bpmnProcessRef || process.id, process]))
+    const stepIds = new Map<string, Set<string>>()
     for (const imported of importedProcesses) {
-      const existing = processes.value.find((process) => process.bpmnDocumentId === documentId && process.bpmnProcessRef === imported.bpmnProcessRef)
-        ?? processes.value.find((process) => process.bpmnDocumentId === documentId && process.id === imported.id)
+      const existing = members.get(imported.bpmnProcessRef || imported.id)
       if (!existing) continue
-      const stepIds = new Set(imported.steps.map(step => step.id))
-      for (const flow of dataFlows.value) {
-        if (flow.sourceProcessId === existing.id && flow.sourceStepId && !stepIds.has(flow.sourceStepId)) {
-          flow.sourceStepId = undefined
-        }
-      }
+      stepIds.set(existing.id, new Set(imported.steps.map(step => step.id)))
       existing.steps = imported.steps
       existing.connections = imported.connections
+    }
+    for (const flow of dataFlows.value) {
+      const ids = stepIds.get(flow.sourceProcessId)
+      if (!ids) continue
+      if (flow.sourceStepId && !ids.has(flow.sourceStepId)) {
+        detachedSteps.set(flow, flow.sourceStepId)
+        flow.sourceStepId = undefined
+      } else {
+        const previous = detachedSteps.get(flow)
+        if (!previous || !ids.has(previous)) continue
+        if (replay && !flow.sourceStepId) flow.sourceStepId = previous
+        detachedSteps.delete(flow)
+      }
     }
     markCustom()
   }
@@ -1448,34 +614,41 @@ export function useProcessMap() {
   function addProcessRelation(
     sourceId: string,
     targetId: string,
-    type: ProcessRelationType,
+    type: Exclude<ProcessRelationType, 'data'>,
     label: string
   ) {
     const source = processes.value.find((process) => process.id === sourceId)
     if (!source || sourceId === targetId || !processes.value.some((process) => process.id === targetId)) return null
-    const duplicate = source.relations.find((relation) => relation.targetId === targetId && relation.type === type)
-    if (duplicate) {
-      duplicate.label = label || duplicate.label
-      markCustom()
-      return duplicate
-    }
+    if (source.relations.some(relation => relation.targetId === targetId && relation.type === type)) return null
     const relation: ProcessRelation = {
-      id: `${sourceId}-relation-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: availableId(source.relations, `${sourceId}-relation-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`),
       targetId,
       type,
-      label: label || 'Prozessübergabe'
+      label: label.trim() || { handoff: 'Prozessübergabe', governance: 'Governance', support: 'Unterstützung' }[type]
     }
     source.relations.push(relation)
     markCustom()
     return relation
   }
 
-  function removeProcessRelation(sourceId: string, relationId: string) {
-    const source = processes.value.find((process) => process.id === sourceId)
-    if (!source) return
-    const index = source.relations.findIndex((relation) => relation.id === relationId)
-    if (index >= 0) source.relations.splice(index, 1)
+  function renameProcessRelation(sourceId: string, relationId: string, label: string) {
+    const source = processes.value.find(process => process.id === sourceId)
+    const relation = source?.relations.find(item => item.id === relationId)
+    const next = label.trim()
+    if (!relation || !next || relation.label === next) return false
+    relation.label = next
     markCustom()
+    return true
+  }
+
+  function removeProcessRelation(sourceId: string, relationId: string) {
+    const source = processes.value.find(process => process.id === sourceId)
+    if (!source) return false
+    const index = source.relations.findIndex(relation => relation.id === relationId)
+    if (index < 0) return false
+    source.relations.splice(index, 1)
+    markCustom()
+    return true
   }
 
   return {
@@ -1484,6 +657,7 @@ export function useProcessMap() {
     bpmnDocuments,
     demoPreset,
     storageLoaded,
+    savePending,
     storageProblem,
     unreadableMap,
     bindStorage,
@@ -1491,32 +665,22 @@ export function useProcessMap() {
     restoreSnapshot,
     removeProcess,
     tools: aiToolCatalog,
+    flowLabels,
     metrics,
-    totalSteps,
-    aiEnabledSteps,
-    coverage,
-    dataFlowGaps,
-    assignedToolIds,
-    openHighRisks,
-    findTool,
     toggleTool,
     addDataFlow,
     updateDataFlow,
+    unlinkPolicy,
     removeDataFlow,
     addProcess,
-    addStep,
-    addWorkflowStep,
-    addConnection,
-    removeConnection,
-    removeStep,
-    updateStepPosition,
     addImportedProcesses,
+    attachBpmnProcess,
     getBpmnDocument,
     setBpmnDocument,
     updateProcessesFromDocument,
     addProcessRelation,
+    renameProcessRelation,
     removeProcessRelation,
-    resetProcesses,
     loadDemoPreset,
     markCustom
   }

@@ -3,10 +3,11 @@ import { createDefaultDataFlows, createDefaultProcesses, isBpmnActivity } from '
 import { actionsCsv, governanceActions } from '../app/utils/actions'
 import { checkDetails, checkSummary, parseCheck } from '../app/utils/checks'
 import {
-  activeSteps, chatHistory, parsePipelineResult, parsePolicyFile, policyConfig, policyInventorySchema, providerInventorySchema,
+  activeSteps, chatContext, chatReport, flowPolicyIndex, parsePolicyFile, policyConfig, policyCopyName, policyInventorySchema, policySummarySchema, policySearchText, policySettings, providerInventorySchema,
   serializePolicy, traceReport, verdict,
-  type ChatTurn, type PipelineResult
+  type ChatTurn
 } from '../app/utils/policy'
+import type { PipelineResult } from '../app/utils/pipeline'
 import { compatibleEngine, engineInventorySchema, platformHealthSchema, scanSchema, serviceError, supportsEngine } from '../app/utils/service'
 import { monitoringSchema } from '../app/utils/monitoring'
 
@@ -23,7 +24,39 @@ function turn(id: number, status: 'ok' | 'blocked' | 'modified' = 'modified'): C
   }
 }
 
+function chatHistory(turns: ChatTurn[]) {
+  return chatContext(turns).messages
+}
+
 describe('Policy-Vergleich und Chat', () => {
+  it('findet nur aktive Prüfdienste sowie ID, Name und Modell der Policy', () => {
+    const config = policyConfig({
+      pii_output: { enabled: true, mode: 'block', engine: 'scrubadub' },
+      moderation_prompt: { enabled: true, action: 'warn' }
+    })
+    const text = policySearchText({ id: 'QA-1', name: 'Kunden Service', builtin: false, config })
+    for (const phrase of ['kunden service', 'qa-1', 'ollama', 'llama3.2', 'personenbezogene daten', 'pii', 'scrubadub', 'moderation', 'llama-guard']) {
+      expect(text).toContain(phrase)
+    }
+    for (const phrase of ['presidio', 'heuristic', 'guardrails']) expect(text).not.toContain(phrase)
+  })
+
+  it('vergleicht aktive Regeln in Ausführungsreihenfolge und blendet abgeschaltete Optionen aus', () => {
+    const next = policyConfig()
+    const old = policyConfig()
+    old.pii_output.engine = 'andere-engine'
+    old.guardrails_prompt.action = 'warn'
+    old.pii_prompt.mode = 'block'
+    old.fail_closed = true
+    const changes = policySettings(next, old).filter(row => row.different)
+    expect(changes).toEqual([
+      { label: 'Eingabe · Personenbezogene Daten', current: 'presidio · Maskieren', other: 'presidio · Blockieren', different: true },
+      { label: 'Eingabe · Guardrails', current: 'heuristic · Blockieren', other: 'heuristic · Warnen', different: true },
+      { label: 'Bei Prüffehlern', current: 'Fortfahren', other: 'Blockieren', different: true }
+    ])
+    expect(policySettings(next).every(row => !row.different)).toBe(true)
+  })
+
   it('überträgt nur Name und Einstellungen einer Policy als neuen Entwurf', () => {
     const policy = { id: 'nur-pii', builtin: true, revision: 3, name: 'Kontakt', config: policyConfig() }
     const file = serializePolicy(policy)
@@ -43,7 +76,46 @@ describe('Policy-Vergleich und Chat', () => {
       { config: { ...config, pii_prompt: { ...config.pii_prompt, enabled: 'false' } } },
       { config: { ...config, llm: { ...config.llm, token: 'unerwartet' } } }
     ]) expect(() => parsePolicyFile(JSON.stringify({ ...template, ...patch }))).toThrow()
-    expect(() => parsePolicyFile('ungültig')).toThrow()
+    expect(() => parsePolicyFile('ungültig')).toThrow(/kein gültiges JSON/)
+    expect(() => parsePolicyFile('{"format":"safair-policy-suite"}')).toThrow(/Playground/)
+    expect(() => parsePolicyFile('{"format":"safair-process-map"}')).toThrow(/Prozesskarte/)
+  })
+
+  it('lehnt für Eingabefelder ungeeignete Namen und IDs schon beim Import ab', () => {
+    const provider = { name: 'ollama', title: 'Test', detail: '', status: 'ready' }
+    for (const name of ['A\nB', 'A\rB', 'A\0B', 'A\ud83dB', 'A\ude00B']) {
+      const config = policyConfig()
+      const template = { format: 'safair-policy', version: 1, name: 'Vorlage', config }
+      expect(() => parsePolicyFile(JSON.stringify({ ...template, name }))).toThrow(/Name muss einzeilig/)
+      config.llm.model = name
+      expect(() => parsePolicyFile(JSON.stringify(template))).toThrow(/Modell-ID muss einzeilig/)
+      config.llm.model = 'modell'
+      config.pii_prompt.engine = name
+      expect(() => parsePolicyFile(JSON.stringify(template))).toThrow(/Prüfdienst-ID muss einzeilig/)
+      expect(providerInventorySchema.safeParse({ providers: [{ ...provider, models: [name] }] }).success).toBe(false)
+    }
+  })
+
+  it('wendet bei Policy-Namen, Engines und Modellen die Zeichengrenzen der API an', () => {
+    const model = '🙂'.repeat(200)
+    const config = policyConfig()
+    config.llm.model = model
+    config.pii_prompt.engine = '🙂'.repeat(80)
+    const entry = { id: 'test', name: '🙂'.repeat(120), builtin: false, config }
+    expect(policyInventorySchema.safeParse({ policies: [entry] }).success).toBe(true)
+    expect(parsePolicyFile(serializePolicy(entry)).name).toBe(entry.name)
+    expect(() => serializePolicy({ ...entry, name: entry.name + 'a' })).toThrow()
+    const provider = { name: 'ollama', title: 'Test', detail: '', status: 'ready' }
+    expect(providerInventorySchema.safeParse({ providers: [{ ...provider, models: [model] }] }).success).toBe(true)
+    expect(providerInventorySchema.safeParse({ providers: [{ ...provider, models: [model + 'a'] }] }).success).toBe(false)
+    config.llm.model += 'a'
+    expect(() => serializePolicy(entry)).toThrow()
+  })
+
+  it('trennt für den Kopienamen auch an der Zeichengrenze keine Emojis', () => {
+    const name = 'x'.repeat(111) + '🙂'
+    expect(policyCopyName(name + 'Test')).toBe(name + ' (Kopie)')
+    expect(Array.from(policyCopyName('🙂'.repeat(120)))).toHaveLength(120)
   })
 
   it('unterscheidet im Prüfbericht Entwürfe und gespeicherte Versionen', () => {
@@ -73,6 +145,62 @@ describe('Policy-Vergleich und Chat', () => {
     expect(JSON.stringify(history)).not.toMatch(/Eingabe|123|456/)
   })
 
+  it('lässt Beiträge gezielt aus, ohne ältere Paare unbemerkt nachzuschieben', () => {
+    const turns = Array.from({ length: 26 }, (_, index) => turn(index + 1))
+    turns[5]!.omitted = true
+    const history = chatHistory(turns)
+    expect(history).toHaveLength(48)
+    expect(history[0]?.content).toBe('Bearbeitet 2')
+    expect(history.some(entry => entry.content === 'Antwort 6')).toBe(false)
+    turns[5]!.omitted = false
+    expect(chatHistory(turns)).toHaveLength(50)
+  })
+
+  it('wiederholt keine unmaskierten Daten nach einem technischen PII-Fehler', () => {
+    for (const step of ['pii_prompt', 'pii_output']) {
+      const failed = turn(2)
+      failed.result.trace = [{ step, status: 'error', detail: 'Prüfung fehlgeschlagen', duration_ms: 2 }]
+      expect(chatHistory([turn(1), failed, turn(3)])).toEqual(chatHistory([turn(1), turn(3)]))
+    }
+  })
+
+  it('zeigt nur versendbare Texte an und zählt die ausgewählten Paare mit ihren Trennzeichen', () => {
+    const short = turn(1)
+    short.result.processed_prompt = '🙂'
+    short.result.reply = 'OK'
+    const skipped = { ...turn(2), omitted: true }
+    const turns = [short, skipped, turn(3, 'blocked'), { ...turn(4), isolated: true }, short]
+    const context = chatContext(turns)
+    expect(context.choices.map(pair => pair.number)).toEqual([1, 2, 5])
+    expect(context.numbers).toEqual([1, 5])
+    expect(context.characters).toBe(12)
+    expect(JSON.stringify(context.choices)).not.toContain('Eingabe')
+    expect(chatContext([{ ...short, omitted: true }]).messages).toEqual([])
+    skipped.result.reply = 'a'.repeat(100_000)
+    expect(chatContext(turns)).toMatchObject({ limited: true, numbers: [5], characters: 5 })
+  })
+
+  it('exportiert die Prüfungen aller Chatseiten ohne Inhalte, Modell-IDs oder freie Namen', () => {
+    const policy = { id: 'strikt', name: 'Freier Name', builtin: false, revision: 3, config: policyConfig() }
+    const turns = Array.from({ length: 60 }, (_, i) => ({
+      ...turn(i, i === 30 ? 'blocked' : 'ok'), isolated: i === 0, historyTurns: i < 2 ? [] : [i]
+    }))
+    const text = chatReport(policy, 'ollama', turns, '2026-01-02')
+    expect(text).not.toMatch(/Freier Name|llama3.2|Details|Bearbeitet|Eingabe \d|Antwort \d/)
+    const report = JSON.parse(text)
+    expect(report.policy).toEqual({ id: 'strikt', revision: 3 })
+    expect(report.turns).toHaveLength(60)
+    expect(report.turns[0]).toMatchObject({ number: 1, isolated: true, historyPairs: 0 })
+    expect(report.turns[30]).toMatchObject({ number: 31, historyTurns: [30], historyPairs: 1, blocked: true, blocked_step: 'pii_prompt' })
+    expect(report.turns[59].trace).toEqual([{ step: 'pii_prompt', status: 'ok', duration_ms: 12 }])
+  })
+
+  it('nimmt eigenständige Nachrichten auch nach dem Einschalten des Verlaufs nicht in den Kontext auf', () => {
+    const separate: ChatTurn = { ...turn(2), isolated: true }
+    expect(chatHistory([turn(1), separate, turn(3)])).toEqual(chatHistory([turn(1), turn(3)]))
+    expect(chatHistory([separate])).toEqual([])
+  })
+
   it('kürzt den Kontext bei langen Texten ausschließlich an Paargrenzen', () => {
     const long = turn(1)
     long.result.reply = 'a'.repeat(100_000)
@@ -80,9 +208,20 @@ describe('Policy-Vergleich und Chat', () => {
     expect(chatHistory([turn(0), long])).toEqual([])
   })
 
+  it('zählt auch im Chatverlauf wie die API Unicode-Zeichen und die Trennzeilen', () => {
+    const pair = turn(1)
+    pair.result.processed_prompt = '🙂'.repeat(60_000)
+    pair.result.reply = 'a'.repeat(39_998)
+    expect(chatHistory([pair])).toHaveLength(2)
+    pair.result.reply += 'b'
+    expect(chatHistory([pair])).toHaveLength(0)
+  })
+
   it('unterscheidet übersprungene und fehlgeschlagene Prüfungen von einer Freigabe', () => {
     const result = turn(1).result
     const entry = result.trace[0]!
+    expect(verdict(result)).toEqual({ level: 'warn', text: 'Antwort ohne Prüfung durchgelassen' })
+    result.reply = ''
     expect(verdict(result).level).toBe('ok')
     entry.status = 'skipped'
     result.trace.push({ ...entry, step: 'llm', status: 'ok' })
@@ -94,24 +233,14 @@ describe('Policy-Vergleich und Chat', () => {
     expect(verdict(turn(2, 'blocked').result).level).toBe('error')
   })
 
-  it('verwirft widersprüchliche Antworten, leere Chats und unbekannte Prüfschritte', () => {
-    const result = turn(1).result
-    const preview = { ...result, reply: '' }
-    expect(parsePipelineResult(preview, 'preview')).toEqual(preview)
-    expect(() => parsePipelineResult(preview, 'chat')).toThrow()
-    expect(() => parsePipelineResult({ ...result, blocked: true }, 'preview')).toThrow()
-    expect(() => parsePipelineResult({ ...result, trace: [] }, 'chat')).toThrow()
-    expect(() => parsePipelineResult({ ...result, trace: [{ ...result.trace[0], step: 'Fremder Text' }] }, 'chat')).toThrow()
-  })
-
   it('übernimmt weder Inhalte noch Rohdaten und Fehlermeldungen in den Bericht', () => {
     const policy = { id: 'test', name: 'Schutz', builtin: false, config: policyConfig() }
     const result: PipelineResult = turn(1).result
     const trace = [{ ...result.trace[0]!, data: { text: 'Rohdaten' } }]
-    const parsed = parsePipelineResult({ ...result, trace }, 'preview')
-    expect(parsed.trace[0]).not.toHaveProperty('data')
     const report = traceReport([{ policy, result: { ...result, trace } }, { policy, error: 'Interner Fehler' }], '2026-01-01')
-    expect(report).not.toMatch(/Bearbeitet|Antwort|Details|Rohdaten|Interner Fehler|llama3.2/)
+    expect(report).not.toContain(result.processed_prompt)
+    expect(report).not.toContain(result.reply)
+    expect(report).not.toMatch(/Details|Rohdaten|Interner Fehler|llama3.2/)
     expect(JSON.parse(report).policies[0].trace).toEqual([{ step: 'pii_prompt', status: 'modified', duration_ms: 12 }])
   })
 })
@@ -121,10 +250,16 @@ describe('Antworten der Fachdienste', () => {
     const item = { name: 'presidio', title: 'Presidio', detail: '', status: 'ready' }
     const inventory = { default: 'presidio', engines: [item] }
     expect(engineInventorySchema.parse(inventory)).toEqual(inventory)
+    expect(engineInventorySchema.safeParse({ ...inventory, default: 'unknown' }).success).toBe(false)
     for (const engines of [[], [null], [item, item], [{ name: 'falsch' }], [{ ...item, scopes: true }]]) {
       expect(engineInventorySchema.safeParse({ ...inventory, engines }).success).toBe(false)
     }
-    expect(providerInventorySchema.safeParse({ providers: [{ ...item, name: 'openai', models: 'model' }] }).success).toBe(false)
+    const provider = { ...item, name: 'openai', models: ['demo'] }
+    expect(providerInventorySchema.safeParse({ providers: [provider] }).success).toBe(true)
+    for (const models of ['model', [], ['demo', 'demo'], ['  '], ['a'.repeat(201)]]) {
+      expect(providerInventorySchema.safeParse({ providers: [{ ...provider, models }] }).success).toBe(false)
+    }
+    expect(providerInventorySchema.safeParse({ providers: [{ ...provider, models: [], status: 'manual' }] }).success).toBe(true)
   })
 
   it('liest alte Teilkonfigurationen und lehnt mehrdeutige Policy-IDs und ungültige Versionen ab', () => {
@@ -135,6 +270,41 @@ describe('Antworten der Fachdienste', () => {
     for (const invalid of [[policy, policy], [{ ...policy, revision: 0 }], [{ ...policy, config: 'falsch' }]]) {
       expect(policyInventorySchema.safeParse({ policies: invalid }).success).toBe(false)
     }
+  })
+
+  it('übernimmt aus alten Konfigurationen nur bekannte Felder und ausdrücklich aktivierte oder deaktivierte Prüfungen', () => {
+    const identity = { id: 'vorhanden', revision: 1, builtin: false, name: 'Test' }
+    const parse = (config: unknown) => ({ policies: [{ ...identity, config }] })
+    for (const config of [
+      {}, { pii_promt: { enabled: true } }, { fail_closed: null }, { llm: null },
+      { guardrails_prompt: { action: 'block' } }, { pii_output: false },
+      { moderation_prompt: { enabled: false, aktion: 'warn' } }
+    ]) {
+      expect(policyInventorySchema.safeParse(parse(config)).success).toBe(false)
+      expect(policySummarySchema.safeParse(parse(config)).success).toBe(false)
+    }
+    const legacy = parse({ llm: { model: 'lokal' }, guardrails_output: { enabled: true } })
+    const policy = policyInventorySchema.parse(legacy).policies[0]!
+    expect(policy.config.llm).toEqual({ provider: 'ollama', model: 'lokal' })
+    expect(policy.config.guardrails_output).toEqual({ enabled: true, engine: 'heuristic', action: 'warn' })
+    expect(policySummarySchema.parse(legacy).policies).toEqual([identity])
+  })
+
+  it('trennt kompakte Policy-Identitäten von ausführbaren Konfigurationen und gesperrten Einträgen', () => {
+    const identity = { id: 'vorhanden', builtin: false, name: 'Kontakt', revision: 3 }
+    const invalid = { ...identity, id: 'alt' }
+    const summary = { policies: [identity], invalid_policies: [invalid] }
+    expect(policySummarySchema.parse(summary)).toEqual(summary)
+    expect(policyInventorySchema.safeParse(summary).success).toBe(false)
+    const full = { ...summary, policies: [{ ...identity, config: policyConfig() }] }
+    expect(policySummarySchema.parse(full)).toEqual(summary)
+    expect(policyInventorySchema.parse(full)).toEqual(full)
+    for (const bad of [
+      { ...summary, policies: [invalid] },
+      { ...summary, policies: [{ ...identity, config: null }] },
+      { ...summary, policies: [{ ...identity, revision: 0 }] },
+      { ...summary, invalid_policies: [{ ...invalid, config: policyConfig() }] }
+    ]) expect(policySummarySchema.safeParse(bad).success).toBe(false)
   })
 
   it('verhindert einen irreführenden grünen Status und ungültige Zeitangaben', () => {
@@ -158,7 +328,13 @@ describe('Antworten der Fachdienste', () => {
       services: [{ ...sample, id: 'pii', name: 'PII', endpointsUp: 1, endpointsTotal: 1, capabilityIssues: 0, uptimePercent: 100 }]
     }
     expect(monitoringSchema.safeParse(valid).success).toBe(true)
-    for (const patch of [{ checks: [null] }, { history: { pii: [{}] } }, { summary: { ...summary, servicesTotal: 3 } }]) {
+    for (const patch of [
+      { checks: [null] }, { history: { pii: [{}] } }, { summary: { ...summary, servicesTotal: 3 } },
+      { status: 'down' }, { summary: { ...summary, activeIssues: 1 } }, { summary: { ...summary, endpointsUp: 0 } },
+      { services: [{ ...valid.services[0], endpointsUp: 0 }] }, { services: [{ ...valid.services[0], id: 'anderer-dienst' }] },
+      { history: {} }, { history: { pii: [{ ...sample, status: 'down' }] } },
+      { checks: [...valid.checks, ...valid.checks], summary: { ...summary, endpointsTotal: 2, endpointsUp: 2 } }
+    ]) {
       expect(monitoringSchema.safeParse({ ...valid, ...patch }).success).toBe(false)
     }
   })
@@ -201,7 +377,20 @@ describe('Prüfergebnisse', () => {
     expect(compatibleEngine({ languages: ['en', 'es'] }, 'de')).toBe(false)
   })
 
+  it('erklärt Proxy-Ausfälle, ohne technische Fehlermeldungen anzuzeigen', () => {
+    expect(serviceError({ status: 503, data: { message: 'Service Unavailable' } })).toContain('Monitoring')
+    expect(serviceError({ status: 503, data: { message: 'Interne Notiz' } })).not.toContain('Interne Notiz')
+    expect(serviceError({ status: 503, data: { error: 'protection_not_configured' } })).toContain('Zugriffsschutz')
+    expect(serviceError({ status: 504, data: { message: 'Gateway Timeout' } })).toContain('Zeitlimit')
+    expect(serviceError({ name: 'FetchError', cause: { name: 'TypeError' } })).toContain('Verbindung')
+    expect(serviceError({ status: 503, data: { detail: { error: { message: 'Modell einrichten' } } } }))
+      .toBe('Modell einrichten')
+  })
+
   it('erklärt Ablauf, Zeitüberschreitung und Validierungsfehler ohne Rohdaten', () => {
+    expect(serviceError({ data: { detail: [{ msg: 42 }] } })).toContain('Eingaben')
+    expect(serviceError({ data: { detail: { error: { message: { input: 'Geheim' } } } } })).toBeTypeOf('string')
+    expect(serviceError({ status: 503, data: { message: ['Geheim'] } })).toContain('Monitoring')
     expect(serviceError({ status: 401 })).toContain('erneut anmelden')
     expect(serviceError({ cause: { name: 'TimeoutError' } })).toContain('Zeitlimit')
     expect(serviceError({ data: { detail: [{ msg: 'Value error, Bitte prüfen', input: 'Geheim' }] } })).toEqual('Bitte prüfen')
@@ -214,10 +403,11 @@ describe('Aufgaben im Dashboard', () => {
     const processes = createDefaultProcesses()
     const flow = createDefaultDataFlows()[0]!
     Object.assign(flow, { linkedPolicyIds: ['standard', 'alte-policy'], isExternal: true, controlStatus: 'covered' })
-    const matched = (policies?: Set<string>) => governanceActions(processes, [flow], policies).find(item => item.query.flow === flow.id)
+    const matched = (ids?: string[]) => governanceActions(processes, [flow],
+      ids && flowPolicyIndex(ids.map(id => ({ id, name: id, builtin: false })))).find(item => item.query.flow === flow.id)
     expect(matched()).toBeUndefined()
-    expect(matched(new Set(['standard', 'alte-policy']))).toBeUndefined()
-    const missing = matched(new Set(['standard']))
+    expect(matched(['standard', 'alte-policy'])).toBeUndefined()
+    const missing = matched(['standard'])
     expect(missing?.detail).toBe('Policy fehlt · alte-policy')
     expect(missing?.level).toBe('high')
   })
@@ -250,6 +440,9 @@ describe('Aufgaben im Dashboard', () => {
     expect(item.detail).toContain('Abweichung')
     expect(item.detail).toContain('Owner')
     expect(actionsCsv([item])).toContain('"' + "'=Wert" + '"')
+    expect(actionsCsv([item], 'unavailable')).toContain('"Nicht geprüft"')
+    expect(actionsCsv([item], 'checked')).toContain('"Abgeglichen"')
+    expect(actionsCsv([item], 'unlinked')).toContain('"Keine Zuordnung"')
     const firstMedium = actions.findIndex(item => item.level === 'medium')
     expect(firstMedium).toBeGreaterThan(0)
     expect(actions.slice(firstMedium).every(item => item.level === 'medium')).toBe(true)

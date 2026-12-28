@@ -7,6 +7,9 @@ export interface UpstreamService {
   url: string
 }
 
+export const singleLine = /^[^\r\n\u0000]+$/u
+export const modelProviders = ['ollama', 'openai', 'anthropic'] as const
+
 export const config = {
   port: Number(process.env.GATEWAY_PORT ?? 8080),
   corsOrigins: (process.env.CORS_ORIGINS ?? 'http://localhost:3000')

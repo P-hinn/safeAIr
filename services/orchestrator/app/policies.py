@@ -5,8 +5,10 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
 
 Provider = Literal["ollama", "openai", "anthropic"]
-ModelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
-EngineName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+# Namen und IDs erscheinen in einzeiligen Eingabefeldern.
+SINGLE_LINE = r"^[^\r\n\u0000]+$"
+ModelName = Annotated[str, StringConstraints(strip_whitespace=True, pattern=SINGLE_LINE, min_length=1, max_length=200)]
+EngineName = Annotated[str, StringConstraints(strip_whitespace=True, pattern=SINGLE_LINE, min_length=1, max_length=80)]
 
 
 class Settings(BaseModel):
@@ -64,5 +66,5 @@ class PolicyConfig(Settings):
 
 
 class PolicyRequest(Settings):
-    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    name: Annotated[str, StringConstraints(strip_whitespace=True, pattern=SINGLE_LINE, min_length=1, max_length=120)]
     config: PolicyConfig

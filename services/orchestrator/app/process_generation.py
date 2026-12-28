@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 OPENAI_API_URL = "https://api.openai.com/v1"
 OPENAI_TIMEOUT = 150.0
@@ -25,18 +26,29 @@ class ProviderResponseError(RuntimeError):
 
 
 class ProcessGenerationRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     description: str = Field(min_length=20, max_length=20_000)
     company_context: str | None = Field(default=None, max_length=8_000)
 
 
-class DraftLane(BaseModel):
+class DraftPart(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid", strict=True)
+
+    @field_validator("*")
+    @classmethod
+    def xml_text(cls, value):
+        if isinstance(value, str) and re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", value):
+            raise ValueError("Der Entwurf enthält ungültige XML-Zeichen.")
+        return value
+
+
+class DraftLane(DraftPart):
     id: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]*$")
     name: str = Field(min_length=1, max_length=160)
 
 
-class DraftActivity(BaseModel):
+class DraftActivity(DraftPart):
     id: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]*$")
     name: str = Field(min_length=1, max_length=180)
     description: str = Field(default="", max_length=1_500)
@@ -53,14 +65,14 @@ class DraftActivity(BaseModel):
     control: str = Field(default="", max_length=1_500)
 
 
-class DraftFlow(BaseModel):
+class DraftFlow(DraftPart):
     id: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]*$")
     source: str
     target: str
     label: str | None = Field(default=None, max_length=180)
 
 
-class ProcessDraft(BaseModel):
+class ProcessDraft(DraftPart):
     name: str = Field(min_length=1, max_length=180)
     description: str = Field(min_length=1, max_length=3_000)
     owner: str = Field(default="Noch nicht zugewiesen", max_length=180)
@@ -89,7 +101,7 @@ def validate_graph(draft: ProcessDraft) -> ProcessDraft:
         raise _error("Aktivitäts-IDs müssen eindeutig sein.")
     if len(flow_ids) != len(set(flow_ids)):
         raise _error("Flow-IDs müssen eindeutig sein.")
-    unknown_lanes = sorted({activity.lane_id for activity in draft.activities if activity.lane_id and activity.lane_id not in lane_ids})
+    unknown_lanes = sorted({activity.lane_id for activity in draft.activities if activity.lane_id is not None and activity.lane_id not in lane_ids})
     if unknown_lanes:
         raise _error(f"Unbekannte Lane-Referenzen: {', '.join(unknown_lanes)}")
     node_set = set(node_ids)
@@ -141,10 +153,16 @@ def _api_key() -> str:
     return key
 
 
+def _complete_response(payload: dict) -> bool:
+    return (payload.get("status", "completed") == "completed" and payload.get("error") is None
+            and payload.get("incomplete_details") is None)
+
+
 def _extract_response_text(payload: dict) -> str:
     output = payload.get("output") if isinstance(payload, dict) else None
-    if not isinstance(output, list):
+    if not isinstance(output, list) or not _complete_response(payload):
         raise ProviderResponseError("Der Anbieter lieferte eine ungültige Entwurfsantwort.")
+    texts = []
     for item in output:
         if not isinstance(item, dict) or not isinstance(item.get("content"), list):
             continue
@@ -155,8 +173,13 @@ def _extract_response_text(payload: dict) -> str:
                 raise InvalidDraftError("Diese Anfrage wird vom Modell nicht unterstützt.")
             text = content.get("text")
             if content.get("type") == "output_text" and isinstance(text, str) and text.strip():
-                return text
-    raise ProviderResponseError("Die OpenAI-Antwort enthielt keinen strukturierten Entwurf.")
+                if (item.get("type", "message") != "message" or item.get("role", "assistant") != "assistant"
+                        or not _complete_response(item)):
+                    raise ProviderResponseError("Der Anbieter lieferte keinen vollständigen Entwurf.")
+                texts.append(text)
+    if len(texts) != 1:
+        raise ProviderResponseError("Die OpenAI-Antwort enthielt keinen eindeutigen strukturierten Entwurf.")
+    return texts[0]
 
 
 def _strict_schema(value):
@@ -172,6 +195,7 @@ def _strict_schema(value):
 
 
 async def _request_draft(description: str, company_context: str | None, repair_error: str | None = None) -> ProcessDraft:
+    key = _api_key()
     schema = _strict_schema(ProcessDraft.model_json_schema())
     system_prompt = (
         "Du bist ein BPMN-2.0-Prozessarchitekt. Erzeuge einen fachlich prüfbaren, kompakten Prozessentwurf. "
@@ -204,7 +228,7 @@ async def _request_draft(description: str, company_context: str | None, repair_e
     async with httpx.AsyncClient(timeout=OPENAI_TIMEOUT) as client:
         response = await client.post(
             f"{OPENAI_API_URL}/responses",
-            headers={"Authorization": f"Bearer {_api_key()}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json=body,
         )
     try:
@@ -228,12 +252,15 @@ async def generate_process_draft(request: ProcessGenerationRequest) -> ProcessDr
         return validate_graph(repaired)
 
 
-async def transcribe_audio(filename: str, content: bytes, content_type: str) -> dict:
+async def transcribe_audio(content: bytes, content_type: str) -> dict:
+    key = _api_key()
+    # Ursprüngliche Dateinamen können vertrauliche Informationen enthalten.
+    filename = "sprachnotiz.mp4" if content_type.endswith("/mp4") else "sprachnotiz.webm"
     model = os.environ.get("OPENAI_TRANSCRIPTION_MODEL", "gpt-4o-transcribe")
     async with httpx.AsyncClient(timeout=OPENAI_TIMEOUT) as client:
         response = await client.post(
             f"{OPENAI_API_URL}/audio/transcriptions",
-            headers={"Authorization": f"Bearer {_api_key()}"},
+            headers={"Authorization": f"Bearer {key}"},
             data={"model": model, "response_format": "json"},
             files={"file": (filename, content, content_type)},
         )
@@ -243,8 +270,12 @@ async def transcribe_audio(filename: str, content: bytes, content_type: str) -> 
         raise ProviderResponseError(f"Transkription fehlgeschlagen (HTTP {response.status_code}). Bitte Modell und API-Zugang prüfen.") from exc
     payload = response.json()
     text = payload.get("text") if isinstance(payload, dict) else None
-    if not isinstance(text, str):
+    if not isinstance(text, str) or not _complete_response(payload):
         raise ProviderResponseError("Der Anbieter lieferte kein gültiges Transkript.")
+    try:
+        text.encode("utf-8")
+    except UnicodeError as error:
+        raise ProviderResponseError("Der Anbieter lieferte kein gültiges Transkript.") from error
     text = text.strip()
     if not text:
         raise InvalidDraftError("Die Audiodatei enthielt kein verwertbares Transkript.")

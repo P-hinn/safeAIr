@@ -1,0 +1,30 @@
+# Nur für stack.sh. Keine Portfreigabe und kein Zugriff auf den lokalen Ollama-Dienst.
+services:
+  pii-service:
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 1g
+  test-model:
+    image: python:3.12-slim
+    command: ["python", "-I", "-B", "/model.py"]
+    read_only: true
+    volumes:
+      - ./apps/web/tests/fixtures/model.py:/model.py:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:11434/api/tags')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
+  moderation-service:
+    environment:
+      OLLAMA_URL: http://test-model:11434
+    depends_on:
+      test-model:
+        condition: service_healthy
+  orchestrator:
+    environment:
+      OLLAMA_URL: http://test-model:11434
+    depends_on:
+      test-model:
+        condition: service_healthy

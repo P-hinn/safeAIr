@@ -18,19 +18,16 @@ const props = withDefaults(defineProps<{
   version?: number
   autoStart?: boolean
   autoStartDelay?: number
-  stepDelay?: number
 }>(), {
   steps: undefined,
   storageKey: 'safair:onboarding-tour',
   version: 2,
   autoStart: true,
-  autoStartDelay: 650,
-  stepDelay: 0
+  autoStartDelay: 650
 })
 
 const emit = defineEmits<{
   navigationVisibility: [visible: boolean]
-  stepChange: [index: number]
 }>()
 
 const defaultSteps: TourStep[] = [
@@ -58,19 +55,25 @@ const defaultSteps: TourStep[] = [
     target: '[data-onboarding="monitoring-link"]'
   },
   {
-    eyebrow: '04 · Governance',
+    eyebrow: '04 · Datenflüsse',
+    title: 'Was ist von einer Änderung betroffen?',
+    description: 'Filtere das Register nach Policy, Werkzeug oder Monitoring-Status. Du kannst die Treffer als CSV mitnehmen oder den betroffenen Datenfluss direkt in der Karte öffnen.',
+    target: '[data-onboarding="register-link"]'
+  },
+  {
+    eyebrow: '05 · Governance',
     title: 'Regeln festlegen',
     description: 'Kopiere eine vorhandene Policy und lege für Eingaben und Antworten fest, wann Inhalte maskiert, gemeldet oder blockiert werden.',
     target: '[data-onboarding="governance-group"]'
   },
   {
-    eyebrow: '05 · Playground',
+    eyebrow: '06 · Playground',
     title: 'Testen ohne Chat-Modell',
-    description: 'Probiere eine Beispieleingabe aus und vergleiche zwei Policies. Der Prüfverlauf zeigt, welche Schritte den Text ändern oder die Anfrage stoppen.',
+    description: 'Vergleiche zwei Policies mit einer eigenen Eingabe oder der Beispielreihe. Du siehst, welche Schritte den Text ändern oder die Anfrage stoppen.',
     target: '[data-onboarding="playground-link"]'
   },
   {
-    eyebrow: '06 · Entwicklung',
+    eyebrow: '07 · Entwicklung',
     title: 'API-Dokumentation',
     description: 'In der interaktiven Dokumentation findest du die Schnittstellen für deine eigenen Integrationen.',
     target: '[data-onboarding="api-docs-link"]'
@@ -83,7 +86,7 @@ const defaultSteps: TourStep[] = [
   }
 ]
 
-const tourSteps = computed(() => props.steps?.length ? props.steps : defaultSteps)
+const tourSteps = shallowRef<TourStep[]>(defaultSteps)
 
 const active = ref(false)
 const currentIndex = ref(0)
@@ -100,6 +103,8 @@ let panelObserver: ResizeObserver | undefined
 let startTimer: ReturnType<typeof setTimeout> | undefined
 let previousFocus: HTMLElement | null = null
 let transition = 0
+let positionFrame = 0
+let initialScroll = 0
 
 const currentStep = computed(() => tourSteps.value[currentIndex.value] ?? tourSteps.value[0]!)
 const isLastStep = computed(() => currentIndex.value === tourSteps.value.length - 1)
@@ -135,68 +140,55 @@ function targetElement() {
   return document.querySelector<HTMLElement>(currentStep.value.target)
 }
 
-function placePanel(rect: DOMRect | null) {
-  const viewportWidth = window.innerWidth
-  const viewportHeight = window.innerHeight
+function updatePosition(scrollTarget = false) {
+  if (!active.value || !panel.value) return
+  const target = targetElement()
   const margin = 16
   const gap = 18
-  const width = Math.min(390, viewportWidth - margin * 2)
-  const panelHeight = Math.min(panel.value?.offsetHeight ?? 300, viewportHeight - margin * 2)
-  const maxTop = Math.max(margin, viewportHeight - panelHeight - margin)
+  const width = Math.min(390, window.innerWidth - margin * 2)
+  const height = panel.value.offsetHeight
+  const maxTop = Math.max(margin, window.innerHeight - height - margin)
+  const maxLeft = window.innerWidth - width - margin
+  let left = (window.innerWidth - width) / 2
+  let top = (window.innerHeight - height) / 2
 
-  if (!rect || viewportWidth <= 700) {
-    panelStyle.value = {
-      width: `${width}px`,
-      left: `${Math.max(margin, (viewportWidth - width) / 2)}px`,
-      top: viewportWidth <= 700
-        ? `${maxTop}px`
-        : `${Math.min(maxTop, Math.max(margin, (viewportHeight - panelHeight) / 2))}px`
+  hasTarget.value = Boolean(target)
+  if (target) {
+    if (scrollTarget) {
+      // Bei schmalen Ansichten Platz für die Anleitung unter dem Ziel lassen.
+      if (target.closest('.sidebar')) {
+        target.scrollIntoView({ behavior: 'instant', block: window.innerWidth > 700 ? 'center' : 'start' })
+      } else {
+        const rect = target.getBoundingClientRect()
+        const header = document.querySelector('.topbar')?.getBoundingClientRect().bottom ?? 0
+        const preferred = Math.max(header + gap, (maxTop - gap - rect.height + header) / 2)
+        window.scrollBy({ top: rect.top - preferred, behavior: 'instant' })
+      }
     }
-    return
+    const rect = target.getBoundingClientRect()
+    const padding = 7
+    highlightStyle.value = {
+      width: `${rect.width + padding * 2}px`,
+      height: `${rect.height + padding * 2}px`,
+      left: `${rect.left - padding}px`,
+      top: `${rect.top - padding}px`
+    }
+    if (rect.right + gap <= maxLeft || rect.left - gap >= width + margin) {
+      left = rect.right + gap <= maxLeft ? rect.right + gap : rect.left - width - gap
+      top = rect.top
+    } else {
+      if (window.innerWidth > 700) left = rect.left
+      const below = window.innerHeight - rect.bottom
+      top = below >= height + gap + margin || below >= rect.top
+        ? rect.bottom + gap
+        : rect.top - height - gap
+    }
   }
-
-  let left = rect.right + gap
-  let top = rect.top + Math.min(24, rect.height / 4)
-
-  if (left + width > viewportWidth - margin) left = rect.left - width - gap
-  if (left < margin) {
-    left = Math.min(viewportWidth - width - margin, Math.max(margin, rect.left))
-    top = rect.bottom + gap
-    if (top + panelHeight > viewportHeight - margin) top = rect.top - panelHeight - gap
-  }
-
   panelStyle.value = {
     width: `${width}px`,
-    left: `${Math.min(viewportWidth - width - margin, Math.max(margin, left))}px`,
+    left: `${Math.min(maxLeft, Math.max(margin, left))}px`,
     top: `${Math.min(maxTop, Math.max(margin, top))}px`
   }
-}
-
-async function updatePosition(scrollTarget = false) {
-  if (!active.value) return
-  const target = targetElement()
-  hasTarget.value = Boolean(target)
-
-  if (!target) {
-    highlightStyle.value = {}
-    await nextTick()
-    placePanel(null)
-    return
-  }
-
-  if (scrollTarget) target.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'center', inline: 'nearest' })
-  await nextTick()
-  await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-  if (!active.value || !target.isConnected) return
-  const rect = target.getBoundingClientRect()
-  const padding = 7
-  highlightStyle.value = {
-    width: `${rect.width + padding * 2}px`,
-    height: `${rect.height + padding * 2}px`,
-    left: `${rect.left - padding}px`,
-    top: `${rect.top - padding}px`
-  }
-  placePanel(rect)
 }
 
 function stepUsesNavigation() {
@@ -206,28 +198,34 @@ function stepUsesNavigation() {
 async function showStep(index: number) {
   const id = ++transition
   currentIndex.value = Math.min(Math.max(index, 0), tourSteps.value.length - 1)
-  emit('stepChange', currentIndex.value)
   await nextTick()
   if (id !== transition) return
   const navigationStep = stepUsesNavigation()
   emit('navigationVisibility', navigationStep)
-  const delay = Math.max(navigationStep ? 220 : 0, props.stepDelay)
-  if (delay) await new Promise((resolve) => window.setTimeout(resolve, delay))
+  if (panel.value) {
+    panel.value.scrollTop = 0
+    panel.value.focus({ preventScroll: true })
+  }
+  if (navigationStep) await new Promise((resolve) => window.setTimeout(resolve, 220))
   if (id !== transition) return
-  await updatePosition(true)
-  await nextTick()
-  if (id === transition) panel.value?.focus({ preventScroll: true })
+  updatePosition(true)
 }
 
 function start() {
   clearTimeout(startTimer)
   if (active.value) return
+  // Nur sichtbare Bereiche der aktuellen Ansicht erklären. Die Tour darf
+  // keinen Prozess wechseln oder den Undo-Verlauf des Designers verwerfen.
+  tourSteps.value = props.steps?.filter(step => !step.target || document.querySelector(step.target)?.getClientRects().length) ?? defaultSteps
+  if (!tourSteps.value.length) return
+  currentIndex.value = 0
+  initialScroll = window.scrollY
   previousFocus = document.activeElement as HTMLElement | null
   active.value = true
   nextTick(() => {
     panelObserver?.disconnect()
     if (panel.value && typeof ResizeObserver !== 'undefined') {
-      panelObserver = new ResizeObserver(() => void updatePosition())
+      panelObserver = new ResizeObserver(handleViewportChange)
       panelObserver.observe(panel.value)
     }
     void showStep(0)
@@ -241,6 +239,7 @@ function finish(status: StoredTourState['status']) {
   panelObserver?.disconnect()
   emit('navigationVisibility', false)
   nextTick(() => {
+    window.scrollTo({ top: initialScroll, behavior: 'instant' })
     if (previousFocus?.isConnected && !previousFocus.closest('[inert]')) previousFocus.focus({ preventScroll: true })
     else document.getElementById('main-content')?.focus({ preventScroll: true })
   })
@@ -260,6 +259,7 @@ function previous() {
 
 function handleKeydown(event: KeyboardEvent) {
   if (!active.value) return
+  event.stopPropagation()
   if (event.key === 'Tab' && panel.value) {
     // Safari kann Schaltflächen bei der systemweiten Tab-Navigation überspringen.
     event.preventDefault()
@@ -276,11 +276,15 @@ function handleKeydown(event: KeyboardEvent) {
 }
 
 function handleViewportChange() {
-  void updatePosition()
+  if (!active.value || positionFrame) return
+  positionFrame = requestAnimationFrame(() => {
+    positionFrame = 0
+    updatePosition()
+  })
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', handleKeydown)
+  window.addEventListener('keydown', handleKeydown, true)
   window.addEventListener('resize', handleViewportChange)
   window.addEventListener('scroll', handleViewportChange, true)
 
@@ -291,8 +295,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   transition++
+  cancelAnimationFrame(positionFrame)
   clearTimeout(startTimer)
-  window.removeEventListener('keydown', handleKeydown)
+  window.removeEventListener('keydown', handleKeydown, true)
   window.removeEventListener('resize', handleViewportChange)
   window.removeEventListener('scroll', handleViewportChange, true)
   panelObserver?.disconnect()
@@ -362,7 +367,7 @@ defineExpose({ start })
   position: fixed;
   z-index: 3;
   max-height: calc(100vh - 32px);
-  padding: 27px;
+  padding: 22px;
   overflow-y: auto;
   border: 1px solid var(--ink);
   border-top: 5px solid var(--blue);
@@ -374,16 +379,15 @@ defineExpose({ start })
 }
 .tour-meta { display: flex; align-items: center; justify-content: space-between; gap: 18px; color: #354dcc; font-size: 10px; font-weight: 800; letter-spacing: .11em; text-transform: uppercase; }
 .tour-meta span:last-child { color: var(--ink-soft); letter-spacing: .04em; }
-.tour-panel h2 { margin: 42px 0 13px; color: var(--ink); font-size: clamp(28px, 4vw, 39px); font-weight: 560; line-height: .95; letter-spacing: -.055em; }
+.tour-panel h2 { margin: 20px 0 12px; color: var(--ink); overflow-wrap: anywhere; font-size: 28px; font-weight: 560; line-height: 1.05; letter-spacing: -.055em; }
 .tour-panel > p { margin: 0; color: var(--ink-soft); font-size: 14px; line-height: 1.65; }
-.tour-progress { margin: 27px 0 23px; display: flex; gap: 5px; }
+.tour-progress { margin: 18px 0; display: flex; gap: 5px; }
 .tour-progress i { flex: 1; }
 .tour-progress i { height: 3px; background: var(--surface-soft); transition: background 160ms ease; }
 .tour-progress i.active { background: var(--blue); }
 .tour-actions { margin: 0 -8px -8px; padding: 13px 8px 8px; position: sticky; z-index: 2; bottom: -1px; display: flex; align-items: center; justify-content: space-between; gap: 14px; border-top: 1px solid var(--border); background: var(--surface-raised); }
 .tour-actions > div { display: flex; gap: 8px; }
 .tour-panel button { min-height: 38px; padding: 0 13px; font-size: 10px; }
-.tour-panel button:hover { transform: none; }
 .tour-skip { padding-left: 0 !important; border-color: transparent !important; background: transparent !important; color: var(--ink-soft) !important; }
 .tour-skip:hover { color: var(--ink) !important; }
 .tour-back { border-color: var(--border-strong) !important; background: transparent !important; color: var(--ink) !important; }
@@ -392,13 +396,17 @@ defineExpose({ start })
 .tour-fade-enter-from, .tour-fade-leave-to { opacity: 0; }
 
 @media (max-width: 700px) {
-  .tour-panel { padding: 22px; }
-  .tour-panel h2 { margin-top: 28px; font-size: 30px; }
+  .tour-panel { padding: 16px; }
+  .tour-panel h2 { margin-top: 14px; font-size: 25px; }
   .tour-panel > p { font-size: 13px; }
   .tour-actions { align-items: stretch; flex-direction: column-reverse; }
   .tour-actions > div { display: grid; grid-template-columns: auto 1fr; }
   .tour-actions > div .tour-next:only-child { grid-column: 1 / -1; }
   .tour-skip { align-self: center; }
+}
+
+@media (max-height: 660px) {
+  .tour-highlight + .tour-panel { max-height: min(calc(100dvh - 32px), max(180px, 100dvh - 245px)); }
 }
 
 @media (prefers-reduced-motion: reduce) {

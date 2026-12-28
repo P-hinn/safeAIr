@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { calculateProcessMetrics } from '~/composables/useProcessMap'
+import { calculateProcessMetrics, metricPercent } from '~/composables/useProcessMap'
 
 import { actionsCsv, governanceActions } from '~/utils/actions'
-import { policyInventorySchema } from '~/utils/policy'
 
 const { processes, metrics, dataFlows, demoPreset, storageProblem, storageLoaded } = useProcessMap()
 const { data, state, refresh, status } = usePlatformHealth()
@@ -16,40 +15,84 @@ const coverage = computed(() => {
 })
 const onlineServices = computed(() => Object.values(data.value?.services ?? {}).filter(service => service.status === 'ok').length)
 const totalServices = computed(() => Object.keys(data.value?.services ?? {}).length)
-const search = ref('')
-const expanded = ref(false)
-const urgentOnly = ref(false)
-const taskSearch = ref('')
-const visibleProcesses = computed(() => {
+const { search, processPage, expanded, urgentOnly, taskSearch, taskType, taskPage } = useDashboardFilters()
+const activeProcesses = computed(() => processes.value.filter(process => process.status === 'active').length)
+const processLabels = computed(() => choiceLabels(processes.value, process => process.name))
+const matchingProcesses = computed(() => {
   const term = search.value.trim().toLowerCase()
-  return processes.value.filter(process => [process.name, process.domain, process.owner]
+  if (!term) return processes.value
+  const names = processLabels.value
+  return processes.value.filter(process => [names.get(process.id)!, process.id, process.domain, process.owner]
     .some(field => field.toLowerCase().includes(term)))
-    .map(process => ({ ...process, metrics: calculateProcessMetrics([process]) }))
 })
-const policyInventory = useServiceData('/api/orchestrator/v1/policies', policyInventorySchema)
-const hasPolicyLinks = computed(() => dataFlows.value.some(flow => flow.linkedPolicyIds.length))
-const policyIds = computed(() => {
-  const policies = policyInventory.data.value?.policies
-  if (policyInventory.status.value !== 'success' || !policies) return undefined
-  return new Set(policies.map(p => p.id))
-})
-const attentionItems = computed(() => governanceActions(processes.value, dataFlows.value, policyIds.value))
+const { pages: processPages, visible: currentProcesses, goTo: goToProcesses } = useListPage(matchingProcesses, processPage, 'portfolio', 12)
+const visibleProcesses = computed(() => currentProcesses.value.map(process => ({
+  ...process, name: processLabels.value.get(process.id)!, metrics: calculateProcessMetrics([process])
+})))
+watch(search, () => { processPage.value = 1 })
+const { policies, review, complete, pending, refresh: refreshPolicies } = usePolicyReview(dataFlows)
+const attentionItems = computed(() => governanceActions(processes.value, dataFlows.value, policies.value))
 const urgent = computed(() => attentionItems.value.filter(item => item.level === 'high'))
+const hasTaskFilter = computed(() => Boolean(urgentOnly.value || taskSearch.value.trim() || taskType.value !== 'all'))
 const filteredItems = computed(() => {
   const items = urgentOnly.value ? urgent.value : attentionItems.value
   const term = taskSearch.value.trim().toLowerCase()
-  if (!term) return items
-  return items.filter(item => [item.title, item.type, item.owner, item.processName, item.detail]
-    .some(field => field.toLowerCase().includes(term)))
+  if (!term && taskType.value === 'all') return items
+  const type = taskType.value
+  return items.filter(item => (type === 'score' ? item.affectsScore : type === 'all' || item.type === type)
+    && (!term || [item.title, item.type, item.owner, item.processName, item.detail, ...Object.values(item.query)]
+      .some(field => field?.toLowerCase().includes(term))))
 })
-const visibleItems = computed(() => expanded.value ? filteredItems.value : filteredItems.value.slice(0, 4))
-const today = useState('dashboard-date', () => new Intl.DateTimeFormat('de-DE', {
-  weekday: 'long', day: '2-digit', month: 'long', year: 'numeric', timeZone: 'Europe/Berlin'
-}).format(new Date()))
+const { pages: taskPages, currentPage: visiblePage, visible: currentItems, goTo: goToTasks } =
+  useListPage(filteredItems, taskPage, 'priorities', 12, complete)
+const visibleItems = computed(() => expanded.value ? currentItems.value : filteredItems.value.slice(0, 4))
+const knownCount = computed(() => !complete.value && !attentionItems.value.length ? '–' : attentionItems.value.length)
+watch([taskSearch, urgentOnly, taskType], () => { taskPage.value = 1 })
+function resetTasks() {
+  taskSearch.value = ''
+  urgentOnly.value = false
+  taskType.value = 'all'
+}
+function showScoreGaps() {
+  resetTasks()
+  taskType.value = 'score'
+  expanded.value = true
+  return goToTasks(1)
+}
+function toggleTasks() {
+  expanded.value = !expanded.value
+  if (!expanded.value) goToTasks(1)
+}
+
+function dashboardDate(day: Date) {
+  return day.toLocaleDateString('de-DE', { weekday: 'long', day: '2-digit', month: 'long', year: 'numeric' })
+}
+const today = useState('dashboard-date', () => dashboardDate(new Date()))
+let dayTimer: ReturnType<typeof setTimeout> | undefined
+function refreshDate() {
+  clearTimeout(dayTimer)
+  const now = new Date()
+  today.value = dashboardDate(now)
+  // Bei der Zeitumstellung kann der nächste Tag schon nach 23 Stunden
+  // oder erst nach 25 Stunden beginnen.
+  const next = new Date(now)
+  next.setHours(24, 0, 0, 0)
+  if (!document.hidden) dayTimer = setTimeout(refreshDate, next.getTime() - now.getTime())
+}
+onMounted(() => {
+  refreshDate()
+  document.addEventListener('visibilitychange', refreshDate)
+  window.addEventListener('focus', refreshDate)
+})
+onBeforeUnmount(() => {
+  clearTimeout(dayTimer)
+  document.removeEventListener('visibilitychange', refreshDate)
+  window.removeEventListener('focus', refreshDate)
+})
 
 function exportActions() {
-  const date = new Date().toISOString().slice(0, 10)
-  downloadText(`safair-aufgaben-${date}.csv`, actionsCsv(filteredItems.value), 'text/csv')
+  const date = localFileDate()
+  downloadText(`safair-aufgaben-${date}.csv`, actionsCsv(filteredItems.value, review.value), 'text/csv')
 }
 
 const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : status === 'pilot' ? 'Pilot' : 'Geplant'
@@ -65,7 +108,7 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
       </div>
       <div class="head-actions">
         <span class="report-date">{{ today }}</span>
-        <a v-if="storageLoaded && attentionItems.length" class="button button-secondary tasks-jump" href="#aufgaben">Offene Punkte ({{ attentionItems.length }}) ↓</a>
+        <a v-if="storageLoaded && storageProblem !== 'invalid' && attentionItems.length" class="button button-secondary tasks-jump" href="#aufgaben">Offene Punkte ({{ attentionItems.length }}) ↓</a>
         <NuxtLink to="/process-map" class="button">
           Zur Prozesskarte
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6" /></svg>
@@ -75,13 +118,18 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
 
     <div class="workspace-bar">
       <span v-if="!storageLoaded" role="status">Prozesskarte wird geladen …</span>
-      <span v-else-if="storageProblem" class="storage-warning" role="alert">Lokaler Speicher gestört. <NuxtLink to="/process-map">Karte prüfen und sichern</NuxtLink></span>
+      <span v-else-if="storageProblem">{{ storageProblem === 'invalid' ? 'Keine auswertbare Karte' : 'Angaben aus diesem Tab' }}</span>
       <span v-else-if="demoPreset !== 'custom'"><strong>Beispieldaten</strong> · <NuxtLink to="/process-map">Eigene Karte anlegen oder importieren</NuxtLink></span>
       <span v-else><strong>Eigene Karte</strong> · Nur in diesem Browser gespeichert</span>
       <NuxtLink to="/playground" class="tool-link">Policies testen und vergleichen →</NuxtLink>
     </div>
 
-    <section v-if="storageLoaded && !processes.length" class="card tool-empty">
+    <section v-if="storageProblem === 'invalid'" class="card tool-empty">
+      <h2>Deine Karte lässt sich nicht lesen</h2>
+      <p class="tool-note">Kennzahlen und offene Punkte sind bis zur Wiederherstellung nicht verfügbar.</p>
+      <NuxtLink class="button" to="/process-map">Zur Wiederherstellung</NuxtLink>
+    </section>
+    <section v-else-if="storageLoaded && !processes.length" class="card tool-empty">
       <h2>Noch keine Prozesse erfasst</h2>
       <p class="tool-note">Erstelle einen Prozess oder importiere deine BPMN-Datei. Hier erscheinen dann Kennzahlen und offene Kontrollen.</p>
       <NuxtLink class="button" to="/process-map">Zur Prozesslandkarte</NuxtLink>
@@ -95,7 +143,7 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
         <div class="kpi-content">
           <span>Erfasste Prozesse</span>
           <strong>{{ processes.length }}</strong>
-          <small><b>{{ processes.filter((p) => p.status === 'active').length }}</b> produktiv im Einsatz</small>
+          <small><b>{{ activeProcesses }}</b> produktiv im Einsatz</small>
         </div>
       </article>
 
@@ -105,7 +153,7 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
         </div>
         <div class="kpi-content">
           <span>Automatisierungs&shy;grad</span>
-          <strong>{{ metrics.automationRate }}%</strong>
+          <strong>{{ metricPercent(metrics.automationRate, metrics.activities) }}</strong>
           <small><b>{{ metrics.automatedActivities }}</b> von {{ metrics.activities }} Aktivitäten</small>
         </div>
       </article>
@@ -116,8 +164,15 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
         </div>
         <div class="kpi-content">
           <span>KI-Anteil</span>
-          <strong>{{ metrics.aiShare }}%</strong>
-          <small><b>{{ metrics.aiActivities }}</b> KI-assistierte oder autonome Aktivitäten</small>
+          <strong>{{ metricPercent(metrics.aiShare, metrics.activities) }}</strong>
+          <small v-if="metrics.aiActivities">
+            <b>{{ metrics.aiActivities }}</b> {{ metrics.aiActivities === 1 ? 'Aktivität' : 'Aktivitäten' }}
+            <template v-if="metrics.aiAutonomousActivities">
+              mit KI, davon {{ metrics.aiAutonomousActivities }} autonom ({{ metricPercent(metrics.aiAutonomy, metrics.aiActivities, '\u00a0%') }})
+            </template>
+            <template v-else>mit KI-Assistenz</template>
+          </small>
+          <small v-else>Keine Aktivitäten mit KI erfasst</small>
         </div>
       </article>
 
@@ -127,8 +182,9 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
         </div>
         <div class="kpi-content">
           <span>Automatisierungs&shy;potenzial</span>
-          <strong>{{ metrics.automationPotential }}%</strong>
-          <small><b>{{ metrics.potentialActivities }}</b> manuelle Aktivitäten automatisierbar</small>
+          <strong>{{ metricPercent(metrics.automationPotential, metrics.manualActivities) }}</strong>
+          <small v-if="metrics.manualActivities"><b>{{ metrics.potentialActivities }}</b> von {{ metrics.manualActivities }} manuellen Aktivitäten automatisierbar</small>
+          <small v-else>Keine manuellen Aktivitäten erfasst</small>
         </div>
       </article>
 
@@ -137,20 +193,29 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2 4 5v6c0 5.2 3.3 9 8 11 4.7-2 8-5.8 8-11V5z"/><path d="m9 12 2 2 4-4"/></svg>
         </div>
         <div class="kpi-content">
-          <span>Governance Score</span>
-          <strong>{{ metrics.activities ? metrics.governanceScore : '–' }}<em>/100</em></strong>
-          <small>Aktivitäten mit Verantwortung, Kontrolle und ggf. Freigabe</small>
+          <span>
+            <button v-if="metrics.governedActivities < metrics.activities" type="button" class="kpi-tasks"
+              aria-label="Lücken im Governance Score anzeigen" @click="showScoreGaps">Governance Score ↓</button>
+            <template v-else>Governance Score</template>
+          </span>
+          <strong>{{ metricPercent(metrics.governanceScore, metrics.activities, '') }}<em>/100</em></strong>
+          <small v-if="metrics.activities">
+            <b>{{ metrics.governedActivities }}</b> von {{ metrics.activities }} {{ metrics.activities === 1 ? 'Aktivität' : 'Aktivitäten' }}
+            mit Verantwortung, Kontrolle und ggf. Freigabe
+          </small>
+          <small v-else>Keine Aktivitäten erfasst</small>
         </div>
       </article>
 
       <article class="kpi-card">
-        <div class="kpi-icon" :class="urgent.length ? 'kpi-icon--amber' : 'kpi-icon--green'">
+        <div class="kpi-icon" :class="urgent.length || !complete ? 'kpi-icon--amber' : 'kpi-icon--green'">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
         </div>
         <div class="kpi-content">
           <span><a class="kpi-tasks" href="#aufgaben">Offene Punkte ↓</a></span>
-          <strong>{{ attentionItems.length }}</strong>
-          <small v-if="attentionItems.length">{{ urgent.length }} davon mit hoher Priorität</small>
+          <strong>{{ knownCount }}</strong>
+          <small v-if="!complete">Policy-Prüfung ausstehend</small>
+          <small v-else-if="attentionItems.length">{{ urgent.length }} davon mit hoher Priorität</small>
           <small v-else>Keine offenen Kontrollen gefunden</small>
         </div>
       </article>
@@ -161,7 +226,7 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
         <div class="section-head">
           <div>
             <p class="section-kicker">Portfolio</p>
-            <h2>Prozessabdeckung</h2>
+            <h2 ref="portfolio" tabindex="-1">Prozessabdeckung</h2>
           </div>
           <NuxtLink to="/process-map">Alle Prozesse <span>→</span></NuxtLink>
         </div>
@@ -172,7 +237,8 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
           </div>
           <div class="coverage-copy">
             <h3>Wie werden die Aktivitäten ausgeführt?</h3>
-            <p v-if="metrics.activities">{{ metrics.automationRate }} % der Aktivitäten laufen ganz oder teilweise automatisiert. Bei {{ metrics.aiShare }} % kommt KI zum Einsatz.</p>
+            <p v-if="metrics.activities">{{ metricPercent(metrics.automationRate, metrics.activities, '\u00a0%') }} der Aktivitäten laufen ganz oder teilweise automatisiert.
+              Bei {{ metricPercent(metrics.aiShare, metrics.activities, '\u00a0%') }} kommt KI zum Einsatz.</p>
             <p v-else>Bisher sind keine Aktivitäten erfasst.</p>
             <div class="coverage-legend">
               <span><i class="legend-dot legend-dot--purple" /> Mit KI {{ metrics.aiActivities }}</span>
@@ -183,7 +249,8 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
         </div>
 
         <div class="process-list">
-          <input v-model="search" class="tool-input" type="search" placeholder="Prozess, Bereich oder Verantwortung suchen" aria-label="Prozesse durchsuchen" />
+          <input v-model="search" class="tool-input" type="search" placeholder="Name, ID, Bereich oder Verantwortung" aria-label="Prozesse durchsuchen" />
+          <p v-if="search.trim() && visibleProcesses.length" class="tool-note task-count" role="status">{{ matchingProcesses.length }} von {{ processes.length }} Prozessen</p>
           <p v-if="!visibleProcesses.length" class="tool-note" role="status">Keine passenden Prozesse gefunden.</p>
           <NuxtLink
             v-for="process in visibleProcesses"
@@ -191,7 +258,7 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
             :to="{ path: '/process-map', query: { process: process.id } }"
             class="process-row"
           >
-            <div class="process-avatar">{{ process.name.slice(0, 2).toUpperCase() }}</div>
+            <div class="process-avatar" aria-hidden="true">{{ labelPrefix(process.name) }}</div>
             <div class="process-main">
               <div class="process-title-line">
                 <strong>{{ process.name }}</strong>
@@ -199,38 +266,50 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
               </div>
               <div class="progress-line"><span :style="{ width: `${process.metrics.automationRate}%` }" /></div>
             </div>
-            <div class="process-stat"><strong>{{ process.metrics.automationRate }}%</strong><span>Autom.</span></div>
-            <div class="process-stat"><strong>{{ process.metrics.aiShare }}%</strong><span>KI</span></div>
+            <div class="process-stat"><strong>{{ metricPercent(process.metrics.automationRate, process.metrics.activities) }}</strong><span>Autom.</span></div>
+            <div class="process-stat"><strong>{{ metricPercent(process.metrics.aiShare, process.metrics.activities) }}</strong><span>KI</span></div>
             <svg class="row-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg>
           </NuxtLink>
+          <ListPager :page="processPage" :pages="processPages" label="Seiten der Prozessabdeckung" @go="goToProcesses" />
         </div>
       </article>
 
       <aside class="right-column">
-        <article id="aufgaben" tabindex="-1" class="card attention-card">
+        <article id="aufgaben" ref="priorities" tabindex="-1" class="card attention-card">
           <div class="section-head">
             <div>
               <p class="section-kicker section-kicker--attention">Prioritäten</p>
               <h2>Offene Punkte</h2>
             </div>
-            <span class="attention-count">{{ attentionItems.length }}</span>
+            <span class="attention-count" role="status" :aria-label="pending ? 'Policy-Verknüpfungen werden geprüft' : undefined">
+              {{ pending ? '…' : knownCount }}
+            </span>
           </div>
 
           <div v-if="attentionItems.length" class="actions-bar">
-            <label><input v-model="urgentOnly" type="checkbox" @change="expanded = false" /> Nur hohe Priorität</label>
-            <button class="button-secondary" :disabled="!filteredItems.length" @click="exportActions">CSV ({{ filteredItems.length }})</button>
+            <label><input v-model="urgentOnly" type="checkbox" /> Nur hohe Priorität</label>
+            <button class="button-secondary" :disabled="!filteredItems.length || pending" @click="exportActions">
+              CSV<template v-if="complete || filteredItems.length"> ({{ filteredItems.length }})</template>
+            </button>
           </div>
           <div class="attention-list">
-            <div v-if="hasPolicyLinks && !policyIds" class="tool-note task-count" role="status">
-              <span v-if="['pending', 'idle'].includes(policyInventory.status.value)">Policy-Verknüpfungen werden geprüft …</span>
-              <template v-else>
-                Policy-Verknüpfungen konnten nicht geprüft werden.
-                <button class="button-ghost" @click="policyInventory.refresh()">Erneut prüfen</button>
-              </template>
+            <div v-if="!complete && !pending" class="tool-note task-count" role="status">
+              Policy-Verknüpfungen konnten nicht geprüft werden. Liste und CSV können unvollständig sein.
+              <button class="button-ghost" @click="refreshPolicies()">Erneut prüfen</button>
             </div>
-            <input v-if="attentionItems.length" v-model="taskSearch" type="search" class="tool-input task-search" aria-label="Offene Punkte durchsuchen" placeholder="Aufgabe, Prozess oder Zuständigkeit" @input="expanded = false" />
-            <p v-if="taskSearch.trim()" class="tool-note task-count" role="status">{{ filteredItems.length }} von {{ attentionItems.length }} Punkten gefunden</p>
-            <p v-else-if="!filteredItems.length" class="tool-note" role="status">{{ urgentOnly ? 'Keine Punkte mit hoher Priorität.' : 'Keine offenen Kontrollen in der aktuellen Karte.' }}</p>
+            <select v-if="attentionItems.length" v-model="taskType" class="tool-input task-search" aria-label="Art des offenen Punkts">
+              <option value="all">Alle Arten</option>
+              <option value="score">Lücken im Governance Score</option>
+              <option value="Aktivität">Aktivitäten</option>
+              <option value="Datenfluss">Datenflüsse</option>
+              <option value="Prozess">Prozesse</option>
+            </select>
+            <input v-if="attentionItems.length" v-model="taskSearch" type="search" class="tool-input task-search" aria-label="Offene Punkte durchsuchen" placeholder="Aufgabe, ID, Prozess oder Zuständigkeit" />
+            <div v-if="attentionItems.length && hasTaskFilter" class="task-filter-summary">
+              <span v-if="complete || filteredItems.length" class="tool-note" role="status">{{ filteredItems.length }} von {{ attentionItems.length }} Punkten gefunden</span>
+              <button class="button-ghost" @click="resetTasks">Filter zurücksetzen</button>
+            </div>
+            <p v-else-if="!attentionItems.length && complete" class="tool-note" role="status">Keine offenen Kontrollen in der Karte.</p>
             <NuxtLink
               v-for="item in visibleItems"
               :key="item.id"
@@ -243,8 +322,9 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
               <span><strong>{{ item.title }}</strong><small>{{ item.level === 'high' ? 'Hohe Priorität · ' : '' }}{{ item.processName }}{{ item.owner ? ' · ' + item.owner : '' }}</small><small>{{ item.detail }}</small></span>
               <span class="attention-arrow" aria-hidden="true">→</span>
             </NuxtLink>
-            <button v-if="filteredItems.length > 4" class="button-secondary more" :aria-expanded="expanded" @click="expanded = !expanded">
-              {{ expanded ? 'Weniger anzeigen' : 'Alle ' + filteredItems.length + ' Punkte anzeigen' }}
+            <ListPager v-if="expanded" :page="visiblePage" :pages="taskPages" label="Seiten der offenen Punkte" @go="goToTasks" />
+            <button v-if="filteredItems.length > 4" class="button-secondary more" :aria-expanded="expanded" @click="toggleTasks">
+              {{ expanded ? 'Weniger anzeigen' : taskPages > 1 ? 'Mehr anzeigen (' + filteredItems.length + ' Punkte)' : 'Alle ' + filteredItems.length + ' Punkte anzeigen' }}
             </button>
           </div>
         </article>
@@ -274,11 +354,12 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
 .workspace-bar, .actions-bar { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
 .workspace-bar { margin: -6px 0 22px; color: var(--ink-soft); font-size: 13px; }
 .workspace-bar a { color: #354dcc; font-weight: 650; }
-.storage-warning { color: var(--err); }
 .actions-bar { padding: 14px 20px; font-size: 13px; }
 .actions-bar label { display: flex; gap: 8px; align-items: center; cursor: pointer; }
 .actions-bar input { width: 17px; height: 17px; margin: 0; accent-color: var(--ink); }
 .actions-bar button { min-height: 34px; font-size: 11px; }
+.task-filter-summary { margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.process-list :deep(.pager), .attention-list :deep(.pager) { padding-top: 12px; margin-bottom: 0; }
 .attention-list .more { margin-block: 12px; width: 100%; }
 .attention-list .attention-item { padding-block: 12px; overflow-wrap: anywhere; }
 .attention-item:hover strong { text-decoration: underline; }
@@ -331,12 +412,12 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
 .legend-dot--purple { background: var(--purple); }
 
 .process-list { padding: 7px 22px 13px; }
-.process-row { min-height: 76px; display: flex; align-items: center; gap: 13px; border-top: 1px solid var(--border); text-decoration: none; transition: background 150ms; }
-.process-row:hover { margin: 0 -10px; padding: 0 10px; border-radius: 0; background: var(--surface-soft); }
+.process-row { padding-block: 10px; min-height: 76px; display: flex; align-items: center; gap: 13px; border-top: 1px solid var(--border); text-decoration: none; transition: background 150ms; }
+.process-row:hover { margin: 0 -10px; padding-inline: 10px; border-radius: 0; background: var(--surface-soft); }
 .process-avatar { width: 35px; height: 35px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 0; background: var(--ink); color: var(--acid); font-size: 9px; font-weight: 800; }
 .process-main { min-width: 0; flex: 1; }
-.process-title-line { display: flex; align-items: center; gap: 8px; }
-.process-title-line > strong { overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.process-title-line { display: flex; align-items: center; gap: 5px 8px; flex-wrap: wrap; }
+.process-title-line > strong { font-size: 13px; overflow-wrap: anywhere; min-width: 0; }
 .process-title-line .status-pill { padding: 4px 7px; font-size: 10px; }
 .process-title-line .status-pill::before { width: 4px; height: 4px; }
 .progress-line { height: 4px; margin-top: 8px; overflow: hidden; border-radius: 2px; background: #e9edf3; }
@@ -347,9 +428,22 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
 .row-arrow { width: 15px; color: #9ca8b8; }
 
 .right-column { display: grid; gap: 20px; }
-.attention-card { padding: 0; overflow: hidden; scroll-margin-top: 85px; }
+.attention-card { padding: 0; overflow: hidden; }
 .tasks-jump { display: none; }
 .kpi-tasks { color: #354dcc; text-underline-offset: 3px; }
+button.kpi-tasks {
+  display: inline;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  letter-spacing: normal;
+  text-transform: none;
+  text-align: left;
+  text-decoration: underline;
+}
+button.kpi-tasks:hover { color: var(--ink); }
 .task-search { margin-bottom: 12px; }
 .task-count { margin-bottom: 10px; }
 .attention-count { min-width: 25px; height: 25px; display: grid; place-items: center; border: 1px solid var(--ink); border-radius: 50%; background: var(--acid); color: var(--ink); font-size: 10px; font-weight: 800; }
@@ -386,7 +480,7 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
 }
 
 @media (max-width: 720px) {
-  .dashboard-head { align-items: flex-start; gap: 16px; padding-block: 14px; margin-bottom: 22px; }
+  .dashboard-head { align-items: flex-start; flex-direction: column; gap: 16px; padding-block: 14px; margin-bottom: 22px; }
   .head-actions { width: 100%; align-items: stretch; flex-direction: row; gap: 8px; }
   .head-actions .button { flex: 1; padding-inline: 5px; font-size: 10px; text-align: center; }
   .report-date, .kpi-icon { display: none; }
