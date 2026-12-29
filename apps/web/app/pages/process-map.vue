@@ -1433,7 +1433,7 @@ onBeforeUnmount(() => {
               <button v-if="recordingPhase === 'idle'" class="button-secondary" :disabled="aiBusy" @click="aiError = ''; startRecording()">Sprachnotiz aufnehmen</button>
               <span v-else-if="recordingPhase === 'pending'" role="status">Mikrofon wird angefragt …</span>
               <template v-else-if="recordingPhase === 'recording'">
-                <span class="recording-state"><i /> Aufnahme {{ recordingTime(recordingSeconds) }} / 05:00</span>
+                <span class="recording-state"><i /> Aufnahme <span class="recording-clock">{{ recordingTime(recordingSeconds) }} / 05:00</span></span>
                 <button @click="stopRecording">Aufnahme stoppen</button>
               </template>
               <span v-else-if="recordingPhase === 'stopping'" role="status">Aufnahme wird beendet …</span>
@@ -1710,6 +1710,11 @@ dialog.modal-backdrop .create-modal { min-width: 0; overflow-wrap: anywhere; }
 .ai-prompt-column small { margin-top: -10px; font-size: 11px; color: var(--muted); }
 .ai-prompt-column .limit-exceeded { color: var(--err); font-weight: 700; }
 .speech-controls audio { width: 100%; min-width: 0; height: 40px; }
+.recording-clock {
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .ai-preview-column { overflow-wrap: anywhere; }
 .ai-prompt-column textarea { min-height: 90px; font-size: 12px; line-height: 1.5; }.speech-controls { min-height: 42px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }.speech-controls button { min-height: 36px; font-size: 9px; }.recording-state { display: inline-flex; align-items: center; gap: 7px; color: var(--err); font-size: 11px; font-weight: 700; }.recording-state i { width: 9px; height: 9px; border-radius: 50%; background: var(--err); animation: recording-pulse 1.2s infinite; }.transcribing-state { color: var(--purple); font-size: 11px; font-weight: 700; }.ai-generate { width: 100%; min-height: 45px; }.ai-error { margin: 0; padding: 11px 12px; border: 1px solid var(--err); background: var(--err-soft); color: var(--err); font-size: 11px; line-height: 1.5; }.ai-preview-column { min-width: 0; padding: 22px 24px; border-left: 1px solid var(--border-strong); background: var(--surface-muted); }.ai-preview-head { margin-bottom: 11px; display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }.ai-preview-head > div { display: flex; flex-direction: column; }.ai-preview-head span { color: var(--muted); font-size: 10px; }.ai-preview-head strong { margin-top: 3px; font-size: 16px; }.ai-bpmn-preview { height: 350px; overflow: hidden; border: 1px solid var(--ink); background: #fff; }.ai-bpmn-preview :deep(.bpmn-designer) { min-height: 350px; }.draft-notes { margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }.draft-notes > div { padding: 10px 12px; border: 1px solid var(--border); background: var(--surface); }.draft-notes strong { font-size: 11px; }.draft-notes ul { margin: 7px 0 0; padding-left: 17px; color: var(--muted); font-size: 10px; line-height: 1.5; }.draft-warnings { border-color: var(--warn) !important; background: var(--warn-soft) !important; }.ai-preview-actions { position: sticky; bottom: 0; padding-top: 14px; background: var(--surface-muted); }
 @keyframes recording-pulse { 50% { opacity: .35; transform: scale(.8); } }

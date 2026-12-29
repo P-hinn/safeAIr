@@ -36,6 +36,9 @@ async function launch(verify) {
       if (/Lokale Dienste|Die lokalen Dienste|Start fehlgeschlagen/.test(String(data))) console.log(String(data).slice(0, 170))
     })
     page = await app.firstWindow()
+    // Test windows are hidden. Keep their frame rate like a foreground
+    // window so layout checks can sample consecutive animation frames.
+    await app.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows()[0].webContents.setBackgroundThrottling(false))
     page.setDefaultTimeout(25_000)
     page.on('pageerror', err => errors.push(err.message))
     page.on('request', req => {
@@ -148,7 +151,14 @@ try {
         }
       }, readFileSync(sample).toString('base64'))
       await button('Sprachnotiz aufnehmen').click()
-      await button('Aufnahme stoppen').click()
+      const stop = button('Aufnahme stoppen')
+      await stop.waitFor()
+      const clock = assistant.locator('.recording-clock')
+      const before = await clock.innerText()
+      const start = await stop.boundingBox()
+      await page.waitForFunction(value => document.querySelector('.recording-clock')?.innerText !== value, before)
+      assert.deepEqual(await stop.boundingBox(), start, 'The clock must not move the stop button')
+      await stop.click()
       await button('Lokal transkribieren').click()
       await page.waitForFunction(() => /country/i.test(document.querySelector('.ai-prompt-column textarea').value),
         undefined, {timeout: 170_000})
