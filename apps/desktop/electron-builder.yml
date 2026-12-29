@@ -1,0 +1,64 @@
+appId: org.safair.desktop
+productName: safAIr
+directories:
+  app: .stage/app
+  output: release
+  buildResources: assets
+asar: true
+npmRebuild: false
+files:
+  - src/**
+  - www/**
+  - dist/**
+  - package.json
+  - '!**/*.map'
+extraResources:
+  - from: .stage/runtime
+    to: runtime
+    filter:
+      - '**/*'
+      - '!**/__pycache__/**'
+      - '!**/*.pyc'
+electronLanguages:
+  - de
+  - en
+  - en-US
+electronFuses:
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+  grantFileProtocolExtraPrivileges: false
+mac:
+  category: public.app-category.productivity
+  icon: .stage/icon.png
+  minimumSystemVersion: '14.0'
+  identity: '-'
+  notarize: false
+  hardenedRuntime: false
+  extendInfo:
+    NSMicrophoneUsageDescription: Auf Wunsch kannst du eine Sprachnotiz für einen Prozessentwurf aufnehmen.
+  target: dmg
+dmg:
+  artifactName: safAIr-macOS-${arch}.dmg
+  title: safAIr
+  writeUpdateInfo: false
+  contents:
+    - x: 150
+      y: 180
+    - x: 430
+      y: 180
+      type: link
+      path: /Applications
+win:
+  icon: .stage/icon.png
+  target: nsis
+nsis:
+  artifactName: safAIr-Windows-${arch}.exe
+  oneClick: true
+  perMachine: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  deleteAppDataOnUninstall: false
+  differentialPackage: false
+  runAfterFinish: false

@@ -4,7 +4,7 @@ import { choiceLabels } from './choiceLabels'
 import { comparePreviews } from './policyComparison'
 import { codePointLength, isSingleLine, MAX_MESSAGE_CHARS } from './messageText'
 
-export const providerName = z.enum(['ollama', 'openai', 'anthropic'])
+export const providerName = z.enum(['ollama', 'openai', 'anthropic', 'local'])
 export type ProviderName = z.infer<typeof providerName>
 export interface ChatTarget { provider: ProviderName; model?: string }
 function policyField(limit: number) {

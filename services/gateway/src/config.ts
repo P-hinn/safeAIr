@@ -8,7 +8,7 @@ export interface UpstreamService {
 }
 
 export const singleLine = /^[^\r\n\u0000]+$/u
-export const modelProviders = ['ollama', 'openai', 'anthropic'] as const
+export const modelProviders = ['ollama', 'openai', 'anthropic', 'local'] as const
 
 export const config = {
   port: Number(process.env.GATEWAY_PORT ?? 8080),

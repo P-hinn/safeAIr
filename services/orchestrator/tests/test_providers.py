@@ -208,3 +208,30 @@ def test_concurrent_provider_lists_share_only_the_pending_request():
                 assert load.await_count == 3
 
     asyncio.run(run())
+
+def test_desktop_provider_is_opt_in_and_never_uses_cloud(monkeypatch):
+    for variable in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OLLAMA_URL"):
+        monkeypatch.delenv(variable, raising=False)
+
+    class Model:
+        name = "offline"
+
+        def chat(self, messages):
+            assert messages == [{"role": "user", "content": "Frage"}]
+            return "Antwort"
+
+    messages = [{"role": "user", "content": "Frage"}]
+    with patch.object(providers.httpx, "post") as post:
+        assert all(item["name"] != "local" for item in asyncio.run(providers.provider_infos()))
+        with pytest.raises(providers.ProviderConfigurationError, match="Desktop"):
+            providers.chat("local", "offline", messages)
+
+        monkeypatch.setattr(providers, "local_model", Model())
+        first = asyncio.run(providers.provider_infos())[0]
+        assert first["name"] == "local"
+        assert first["models"] == ["offline"]
+        assert first["status"] == "ready"
+        assert providers.chat("local", "offline", messages) == "Antwort"
+        with pytest.raises(providers.ProviderConfigurationError, match="Desktop"):
+            providers.chat("local", "unknown", messages)
+        post.assert_not_called()

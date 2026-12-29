@@ -155,6 +155,9 @@ async function send() {
     <p v-else-if="current.status === 'manual' || !current.models.includes(model.trim())" class="tool-note">
       {{ current.status === 'manual' ? current.detail : 'Das Modell steht nicht in der aktuellen Liste. Prüfe die Modell-ID oder wähle einen Vorschlag.' }}
     </p>
+    <p v-else-if="provider === 'local'" class="tool-note">
+      Das kleine Modell läuft auf deinem Gerät. Nutze es für kurze Fragen und prüfe seine Antworten. Beim ersten Senden wird es in den Arbeitsspeicher geladen.
+    </p>
     <p v-if="!activeSteps(policy.config, 'prompt').length" class="tool-message tool-message--warn">
       Keine Eingabeprüfung aktiv. Die Nachricht wird unverändert an den Anbieter gesendet.
     </p>

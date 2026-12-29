@@ -14,6 +14,7 @@ const { data: pii } = useServiceData('/api/pii/v1/engines', engineInventorySchem
 const { data: guardrails } = useServiceData('/api/guardrails/v1/engines', engineInventorySchema)
 const { data: moderation } = useServiceData('/api/moderation/v1/engines', engineInventorySchema)
 const { data: providerData } = useServiceData('/api/orchestrator/v1/providers', providerInventorySchema)
+const localModel = computed(() => providerData.value?.providers.find(item => item.name === 'local')?.models[0])
 const editing = ref<Policy>()
 const sourcePolicy = shallowRef<Policy>()
 const compareOriginal = ref(false)
@@ -154,6 +155,7 @@ async function edit(source?: Policy | PolicyIdentity, duplicate = false) {
     name: copy ? policyCopyName(source.name) : source.name,
     config: 'config' in source ? policyConfig(source.config) : { ...policyConfig(), fail_closed: true }
   } : { id: '', name: '', builtin: false, config: policyConfig() }
+  if (!source && localModel.value) editing.value.config.llm = { provider: 'local', model: localModel.value }
   original.value = JSON.stringify(editing.value)
   notice.value = ''
   error.value = ''
@@ -396,6 +398,7 @@ async function remove(policy: PolicyIdentity) {
           <div class="tool-fields">
             <label class="tool-field">Standardanbieter
               <select v-model="editing.config.llm.provider" @change="editing.config.llm.model = provider?.models[0] ?? ''">
+                <option v-if="localModel || editing.config.llm.provider === 'local'" value="local" :disabled="!localModel">Auf diesem Gerät</option>
                 <option value="ollama">Ollama</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option>
               </select>
             </label>

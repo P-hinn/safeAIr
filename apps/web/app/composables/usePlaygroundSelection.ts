@@ -2,11 +2,11 @@ import { providerName, type ChatTarget } from '../utils/policy'
 
 // Nur die gewählten IDs und der Modus gehören zum Link. Nachrichten,
 // Modell-IDs und andere Formulardaten bleiben im aktuellen Tab.
-export function usePlaygroundSelection() {
+export function usePlaygroundSelection(defaultPolicy = 'standard') {
   const route = useRoute()
   const router = useRouter()
   const pagePath = route.path
-  const policyId = ref('standard')
+  const policyId = ref(defaultPolicy)
   const compareId = ref('')
   const mode = ref<'test' | 'chat'>('test')
   const target = shallowRef<ChatTarget>()
@@ -20,7 +20,7 @@ export function usePlaygroundSelection() {
   ], ([policy, compare, provider, requested]) => {
     if (route.path !== pagePath || route.fullPath === localPath) return
     const parsed = providerName.safeParse(provider)
-    policyId.value = typeof policy === 'string' && policy ? policy : 'standard'
+    policyId.value = typeof policy === 'string' && policy ? policy : defaultPolicy
     compareId.value = typeof compare === 'string' && compare !== policyId.value ? compare : ''
     mode.value = parsed.success || requested === 'chat' ? 'chat' : 'test'
     if (!parsed.success) target.value = undefined
@@ -34,7 +34,7 @@ export function usePlaygroundSelection() {
     const location = {
       path: pagePath,
       query: {
-        policy: policyId.value === 'standard' ? undefined : policyId.value,
+        policy: policyId.value === defaultPolicy ? undefined : policyId.value,
         compare: compareId.value || undefined,
         provider,
         mode: chat && !provider ? 'chat' : undefined

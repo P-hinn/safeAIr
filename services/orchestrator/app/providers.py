@@ -1,7 +1,8 @@
-"""LLM-Provider-Adapter: Ollama (lokal), OpenAI, Anthropic."""
+"""LLM-Provider-Adapter und optionale lokale Inferenz in der Desktop-App."""
 
 import asyncio
 import os
+from typing import Protocol
 
 import httpx
 from pydantic import AnyHttpUrl, TypeAdapter
@@ -10,6 +11,17 @@ from .policies import ModelName
 
 TIMEOUT = 120.0
 _model_id = TypeAdapter(ModelName)
+
+
+class LocalModel(Protocol):
+    name: str
+
+    def chat(self, messages: list[dict]) -> str: ...
+
+
+# Only the standalone desktop process installs this adapter. In the web
+# deployment an imported local policy must never fall back to a cloud model.
+local_model: LocalModel | None = None
 
 
 class ProviderConfigurationError(RuntimeError):
@@ -32,11 +44,17 @@ def _ollama_url() -> str:
 async def provider_infos() -> list[dict]:
     # Ein langsamer Anbieter darf die anderen Prüfungen nicht aufhalten.
     async with httpx.AsyncClient(timeout=6.0) as client:
-        return list(await asyncio.gather(
+        inventory = list(await asyncio.gather(
             _provider_info(client, "ollama", "Ollama (lokal)", "OLLAMA_URL"),
             _provider_info(client, "openai", "OpenAI", "OPENAI_API_KEY"),
             _provider_info(client, "anthropic", "Anthropic", "ANTHROPIC_API_KEY"),
         ))
+    if local_model is not None:
+        inventory.insert(0, {
+            "name": "local", "title": "Auf diesem Gerät", "models": [local_model.name],
+            "status": "ready", "detail": "Mitgeliefertes Chatmodell für kurze Fragen. Läuft offline.",
+        })
+    return inventory
 
 
 async def _provider_info(client: httpx.AsyncClient, name: str, title: str, variable: str) -> dict:
@@ -101,6 +119,11 @@ def _assistant_message(message: object) -> str:
 
 def chat(provider: str, model: str, messages: list[dict]) -> str:
     """Führt einen Chat-Call aus. messages: [{role: user|assistant|system, content: str}]"""
+    if provider == "local":
+        if local_model is None or local_model.name != model:
+            raise ProviderConfigurationError("Dieses lokale Modell ist nur in der passenden Desktop-App verfügbar.")
+        return _answer_text(local_model.chat(messages))
+
     if provider == "ollama":
         r = httpx.post(
             f"{_ollama_url()}/api/chat",

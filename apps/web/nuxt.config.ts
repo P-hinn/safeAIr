@@ -1,6 +1,10 @@
 import { siteIcon } from './shared/icon'
 
+// Desktop builds use an isolated copy of the client without the Nuxt server.
+const desktop = process.env.SAFAIR_DESKTOP_BUILD === '1'
+
 export default defineNuxtConfig({
+  ssr: !desktop,
   compatibilityDate: '2026-07-17',
   devtools: { enabled: false },
   typescript: {
@@ -46,7 +50,8 @@ export default defineNuxtConfig({
   runtimeConfig: {
     public: {
       // Überschreibbar via NUXT_PUBLIC_API_BASE
-      apiBase: 'http://localhost:8080'
+      apiBase: desktop ? '/' : 'http://localhost:8080',
+      desktop
     }
   }
 })

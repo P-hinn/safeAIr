@@ -1,0 +1,6 @@
+-r ../../../services/guardrails-service/requirements.txt
+-r ../../../services/moderation-service/requirements.txt
+-r ../../../services/orchestrator/requirements.txt
+-r ../../../services/pii-service/requirements.txt
+# Additional runtime dependency for the bundled llama.cpp bindings.
+diskcache>=5.6.1

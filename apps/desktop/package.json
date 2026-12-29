@@ -1,0 +1,35 @@
+{
+  "name": "safair-desktop",
+  "productName": "safAIr",
+  "version": "1.0.0",
+  "description": "Prozesse, Datenschutz und KI-Policies lokal prüfen",
+  "author": "P-hinn",
+  "private": true,
+  "type": "module",
+  "main": "src/main.mjs",
+  "scripts": {
+    "prepare:app": "node build/prepare.mjs",
+    "start": "electron .",
+    "test": "node --test tests/*.test.mjs",
+    "pack": "electron-builder --dir --publish never",
+    "package": "electron-builder --publish never",
+    "test:app": "node tests/installed.mjs",
+    "test:installer": "node tests/installer.mjs"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "playwright": "1.66.1"
+  },
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "overrides": {
+    "minimatch@>=7 <11.0.8": "^11.0.30",
+    "app-builder-lib@26.18.0": {
+      "semver@7.7.4": "^7.8.6"
+    },
+    "tar@<8.0.2": "^8.2.3"
+  }
+}

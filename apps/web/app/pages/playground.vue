@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { policyInventorySchema, type Policy } from '~/utils/policy'
 
-const { policyId, compareId, mode, target } = usePlaygroundSelection()
+const { policyId, compareId, mode, target } = usePlaygroundSelection(useRuntimeConfig().public.desktop ? 'lokal' : 'standard')
 const { data, status, refresh } = useServiceData('/api/orchestrator/v1/policies', policyInventorySchema)
 // Auch während einer fehlgeschlagenen Aktualisierung bleiben die Formulare
 // und ihre Eingaben im Tab. Senden ist erst nach erfolgreichem Laden möglich.

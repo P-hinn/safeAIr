@@ -20,3 +20,8 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+
+# Desktop installers and isolated build inputs
+/apps/desktop/.stage/
+/apps/desktop/.cache/
+/apps/desktop/release/
