@@ -30,7 +30,7 @@ jobs:
       matrix:
         include:
           - target: macOS-arm64
-            os: macos-15
+            os: macos-26
             ext: dmg
           - target: macOS-x64
             os: macos-15-intel
@@ -57,7 +57,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
-      - run: python -m pip install uv==0.10.9
+      - run: python -m pip install uv==0.10.9 cmake==4.5.2 ninja==1.13.2
       - run: npm ci
       - run: npm test
       - name: Assemble portable runtime, models, UI and gateway (macOS)
@@ -71,7 +71,21 @@ jobs:
           if not defined VCToolsRedistDir exit /B 1
           set CMAKE_GENERATOR=Ninja
           call npm run prepare:app
-      - name: Create native installer
+      - run: npm run test:runtime
+      - name: Assemble Windows application
+        if: runner.os == 'Windows'
+        run: npm run pack
+      - name: Verify packaged Windows services
+        if: runner.os == 'Windows'
+        run: npm run test:runtime -- release/win-unpacked/resources/runtime
+      - name: Verify packaged Windows UI before compression
+        if: runner.os == 'Windows'
+        run: npm run test:app -- release/win-unpacked/safAIr.exe
+      - name: Create Windows installer
+        if: runner.os == 'Windows'
+        run: npm run package -- --prepackaged release/win-unpacked
+      - name: Create macOS installer
+        if: runner.os == 'macOS'
         run: npm run package
       - name: Install, start offline, test features, restart and verify data
         run: npm run test:installer

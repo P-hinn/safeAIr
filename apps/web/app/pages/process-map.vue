@@ -97,6 +97,10 @@ const processPickerName = ref('')
 const transferNotice = ref<{ type: 'success' | 'error'; title: string; detail: string } | null>(null)
 const relationOpen = ref(false)
 const aiOpen = ref(false)
+const desktop = useRuntimeConfig().public.desktop
+const localAssistant = ref(desktop)
+const descriptionLimit = computed(() => localAssistant.value ? 3_000 : 20_000)
+const contextLimit = computed(() => localAssistant.value ? 1_000 : 8_000)
 const aiDescription = ref('')
 const aiCompanyContext = ref('')
 const aiGenerating = ref(false)
@@ -106,8 +110,8 @@ const { phase: recordingPhase, seconds: recordingSeconds, audio, previewUrl, err
 const descriptionLength = computed(() => codePointLength(aiDescription.value.trim()))
 const contextLength = computed(() => codePointLength(aiCompanyContext.value.trim()))
 const aiBusy = computed(() => aiGenerating.value || aiTranscribing.value)
-const canGenerate = computed(() => descriptionLength.value >= 20 && descriptionLength.value <= 20_000
-  && contextLength.value <= 8_000 && recordingPhase.value === 'idle' && !aiBusy.value)
+const canGenerate = computed(() => descriptionLength.value >= 20 && descriptionLength.value <= descriptionLimit.value
+  && contextLength.value <= contextLimit.value && recordingPhase.value === 'idle' && !aiBusy.value)
 const aiDraft = ref<AiProcessDraft>()
 const aiMaterialized = ref<ReturnType<typeof materializeAiDraft>>()
 const aiError = ref('')
@@ -687,10 +691,11 @@ function clearDraft() {
   aiMaterialized.value = undefined
   aiError.value = ''
 }
-watch([aiDescription, aiCompanyContext], clearDraft)
+watch([aiDescription, aiCompanyContext, localAssistant], clearDraft)
 
 function openAiGenerator() {
   clearDraft()
+  localAssistant.value = desktop
   aiOpen.value = true
 }
 
@@ -704,8 +709,11 @@ async function transcribeRecording() {
     const form = new FormData()
     const extension = blob.type.includes('mp4') ? 'mp4' : 'webm'
     form.append('audio', blob, `prozess-sprachnotiz.${extension}`)
-    const payload = await gateway<{ text: string }>('/api/orchestrator/v1/audio/transcriptions', {
-      method: 'POST', body: form, signal: request.signal, timeout: 180_000
+    const path = localAssistant.value ? 'desktop/transcribe' : 'audio/transcriptions'
+    const body = localAssistant.value ? await (await import('~/utils/localVoice')).voiceSamples(blob) : form
+    if (request.signal.aborted) return
+    const payload = await gateway<{ text: string }>('/api/orchestrator/v1/' + path, {
+      method: 'POST', body, signal: request.signal, timeout: 180_000
     })
     if (request.signal.aborted) return
     const transcript = typeof payload?.text === 'string' ? payload.text.trim() : ''
@@ -737,7 +745,8 @@ async function generateAiProcess() {
   aiGenerating.value = true
   clearDraft()
   try {
-    const payload = await gateway<unknown>('/api/orchestrator/v1/processes/generate', {
+    const path = localAssistant.value ? 'desktop/draft' : 'processes/generate'
+    const payload = await gateway<unknown>('/api/orchestrator/v1/' + path, {
       method: 'POST', signal: request.signal, timeout: 180_000,
       body: { description: aiDescription.value.trim(), company_context: aiCompanyContext.value.trim() || null }
     })
@@ -1400,18 +1409,25 @@ onBeforeUnmount(() => {
           <div>
             <p class="section-kicker">KI-Prozessassistent</p>
             <h2>Aus Beschreibung einen BPMN-Entwurf bauen</h2>
-            <span>Entwürfe und Transkriptionen nutzen OpenAI. Die Aufnahme bleibt bis zum Klick auf „Zur Transkription senden“ in diesem Tab. Beim Generieren werden Beschreibung und Kontext übertragen.</span>
+            <span v-if="localAssistant">Beschreibung, Kontext und Aufnahmen bleiben auf diesem Gerät. Die lokale KI schlägt aus Fließtext einen einfachen Ablauf vor. Für eine genaue Reihenfolge schreibe pro Zeile eine Tätigkeit und lass den Kontext leer.</span>
+            <span v-else>Entwürfe und Transkriptionen nutzen OpenAI. Die Aufnahme bleibt bis zum Klick auf „Zur Transkription senden“ in diesem Fenster. Beim Generieren werden Beschreibung und Kontext übertragen.{{ desktop ? ' Dafür ist ein Schlüssel in den Einstellungen nötig.' : '' }}</span>
           </div>
           <button class="delete-icon" aria-label="Dialog schließen" @click="closeAiGenerator">×</button>
         </header>
 
         <div class="ai-modal-grid" :class="{ 'has-preview': aiMaterialized }">
           <div class="ai-prompt-column">
+            <label v-if="desktop" class="field"><span>Verarbeitung</span>
+              <select v-model="localAssistant" :disabled="aiBusy || recordingPhase !== 'idle'">
+                <option :value="true">Auf diesem Gerät · offline</option>
+                <option :value="false">OpenAI · Cloud</option>
+              </select>
+            </label>
             <label class="field"><span>Prozessbeschreibung</span>
               <textarea v-model="aiDescription" :readonly="aiBusy" aria-describedby="description-limit" rows="9" placeholder="Beschreibe Auslöser, Beteiligte, Arbeitsschritte, Entscheidungen, Systeme, Risiken und gewünschtes Ergebnis …" />
             </label>
-            <small id="description-limit" :class="{ 'limit-exceeded': descriptionLength > 20_000 }">
-              {{ descriptionLength.toLocaleString('de-DE') }} von 20.000 Zeichen · mindestens 20
+            <small id="description-limit" :class="{ 'limit-exceeded': descriptionLength > descriptionLimit }">
+              {{ descriptionLength.toLocaleString('de-DE') }} von {{ descriptionLimit.toLocaleString('de-DE') }} Zeichen · mindestens 20
             </small>
             <div class="speech-controls">
               <button v-if="recordingPhase === 'idle'" class="button-secondary" :disabled="aiBusy" @click="aiError = ''; startRecording()">Sprachnotiz aufnehmen</button>
@@ -1424,17 +1440,17 @@ onBeforeUnmount(() => {
               <template v-else>
                 <audio ref="player" preload="none" :src="previewUrl" controls aria-label="Sprachnotiz anhören" />
                 <span v-if="aiTranscribing" class="transcribing-state" role="status">Transkript wird erstellt …</span>
-                <button v-else @click="transcribeRecording">Zur Transkription senden</button>
+                <button v-else @click="transcribeRecording">{{ localAssistant ? 'Lokal transkribieren' : 'Zur Transkription senden' }}</button>
               </template>
               <button v-if="recordingPhase !== 'idle' && !aiTranscribing" class="button-secondary" @click="discardRecording(); aiError = ''">Verwerfen</button>
             </div>
             <label class="field"><span>Unternehmenskontext (optional)</span>
               <textarea v-model="aiCompanyContext" :readonly="aiBusy" aria-describedby="context-limit" rows="4" placeholder="Branche, Organisationsbereiche, Richtlinien oder eingesetzte Systeme" />
             </label>
-            <small id="context-limit" :class="{ 'limit-exceeded': contextLength > 8_000 }">
-              {{ contextLength.toLocaleString('de-DE') }} von 8.000 Zeichen
+            <small id="context-limit" :class="{ 'limit-exceeded': contextLength > contextLimit }">
+              {{ contextLength.toLocaleString('de-DE') }} von {{ contextLimit.toLocaleString('de-DE') }} Zeichen
             </small>
-            <p v-if="descriptionLength > 20_000 || contextLength > 8_000" class="ai-error" role="alert">Bitte kürze die markierten Texte vor dem Generieren.</p>
+            <p v-if="descriptionLength > descriptionLimit || contextLength > contextLimit" class="ai-error" role="alert">Bitte kürze die markierten Texte vor dem Generieren.</p>
             <ServiceAlert v-if="aiError" :message="aiError" class="ai-error" />
             <p v-else-if="recordingError" class="ai-error" role="alert">{{ recordingError }}</p>
             <button class="ai-generate" :disabled="!canGenerate" @click="generateAiProcess">

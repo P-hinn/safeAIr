@@ -53,7 +53,7 @@ function select(field: BpmnField, event: Event) {
   <div class="comparison">
     <strong>Abweichende Felder · {{ fields.length }} in {{ conflicts.length }} {{ conflicts.length === 1 ? 'Prozess' : 'Prozessen' }}</strong>
     <p>{{ labels }}</p>
-    <p>Der Vergleich kann vertrauliche Angaben enthalten. Alle Werte bleiben in diesem Browser.</p>
+    <p>Der Vergleich kann vertrauliche Angaben enthalten. Alle Werte bleiben auf diesem Gerät.</p>
     <button type="button" class="button-secondary" :aria-expanded="expanded" @click="expanded = !expanded">
       {{ expanded ? 'Werte ausblenden' : 'Werte vergleichen' }}
     </button>

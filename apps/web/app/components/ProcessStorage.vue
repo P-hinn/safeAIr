@@ -8,11 +8,14 @@ import { readUtf8 } from '~/utils/files'
 const props = defineProps<{ flushChanges: () => Promise<void>; designerError: boolean; editingLabel: boolean }>()
 const emit = defineEmits<{ reset: [] }>()
 const { snapshot, restoreSnapshot, demoPreset, storageProblem, storageLoaded, savePending, unreadableMap } = useProcessMap()
+const desktop = useRuntimeConfig().public.desktop
+const place = desktop ? 'Fenster' : 'Tab'
 const saveHint = computed(() => {
   if (!storageLoaded.value) return 'Wird geladen …'
   if (storageProblem.value) return 'Nicht gespeichert'
   if (props.designerError) return 'BPMN-Änderung nicht gespeichert'
   if (props.editingLabel) return 'Beschriftung mit Enter übernehmen'
+  if (desktop) return savePending.value ? 'Speichert lokal …' : 'Auf diesem Gerät gespeichert'
   return savePending.value ? 'Speichert im Browser …' : 'Nur in diesem Browser gespeichert'
 })
 const storage = inject(processStorageControls)!
@@ -77,7 +80,7 @@ function checkCombination() {
     const result = source.combine(versions)
     if ('conflicts' in result) overlaps.value = result.conflicts
     else if (result.kept || overlaps.value.length) combined.value = result
-    else combineMessage.value = 'Im anderen Stand fehlen keine Änderungen aus diesem Tab. Du kannst ihn direkt übernehmen.'
+    else combineMessage.value = `Im anderen Stand fehlen keine Änderungen aus diesem ${place}. Du kannst ihn direkt übernehmen.`
   } catch (reason) {
     combineMessage.value = reason instanceof Error ? reason.message : 'Die Stände passen nicht zusammen.'
   }
@@ -98,8 +101,8 @@ const busy = ref(false)
 const notice = ref('')
 const error = ref('')
 const warnings = {
-  unavailable: 'Speichern im Browser fehlgeschlagen. Prüfe den freien Speicher und lade eine Sicherung herunter, bevor du diese Seite verlässt.',
-  conflict: 'Die Karte wurde in einem anderen Tab geändert. Automatisches Speichern pausiert. Sichere deine Änderungen und vergleiche die beiden Stände.',
+  unavailable: 'Lokales Speichern fehlgeschlagen. Prüfe den freien Speicher und lade eine Sicherung herunter, bevor du diese Seite verlässt.',
+  conflict: `Die Karte wurde in einem anderen ${place} geändert. Automatisches Speichern pausiert. Sichere deine Änderungen und vergleiche die beiden Stände.`,
   invalid: 'Die gespeicherte Karte konnte nicht gelesen werden. Zurzeit siehst du Beispieldaten. Sichere die Originaldaten und prüfe sie vor dem Ersetzen.'
 }
 
@@ -137,7 +140,7 @@ async function compare(file?: File | 'original') {
     let originalFields: string[] | undefined
     const recordFields = (fields: string[]) => { originalFields = fields }
     const source = file ? {
-      filename: file === 'original' ? 'Originaldaten aus dem Browser' : file.name,
+      filename: file === 'original' ? 'Lokal gespeicherte Originaldaten' : file.name,
       next: file === 'original'
         ? storage.readOriginal(record, recordFields)
         : parseBackup(await readUtf8(file), record, recordFields)
@@ -160,7 +163,7 @@ function downloadRecovery() {
   try {
     downloadText('safair-wiederherstellung.json', serializeBackup(candidate.value.next), 'application/json')
     error.value = ''
-    notice.value = 'Geprüfte Kopie erstellt. Im Browser wurde nichts ersetzt. Bewahre die Datei vertraulich auf.'
+    notice.value = 'Geprüfte Kopie erstellt. Die gespeicherten Daten bleiben unverändert. Bewahre die Datei vertraulich auf.'
   } catch {
     error.value = 'Die geprüfte Kopie konnte nicht heruntergeladen werden.'
   }
@@ -172,7 +175,7 @@ async function retry() {
   try {
     await props.flushChanges()
     await storage.retry()
-    if (!storageProblem.value) notice.value = 'Die Karte ist wieder im Browser gespeichert.'
+    if (!storageProblem.value) notice.value = desktop ? 'Die Karte ist wieder lokal gespeichert.' : 'Die Karte ist wieder im Browser gespeichert.'
     else if (storageProblem.value === 'unavailable') error.value = 'Speichern ist weiterhin nicht möglich.'
   } catch {
     error.value = 'Die letzte Änderung konnte nicht gespeichert werden. Prüfe den Designer.'
@@ -200,7 +203,7 @@ async function confirmRestore() {
     notice.value = storageProblem.value
       ? 'Die Sicherung ist geöffnet. Prüfe den Speicherstatus, bevor du diese Seite verlässt.'
       : merging ? 'Beide Stände zusammengeführt und gespeichert.'
-        : raw === undefined ? 'Sicherung wiederhergestellt.' : 'Stand aus dem anderen Tab übernommen.'
+        : raw === undefined ? 'Sicherung wiederhergestellt.' : `Stand aus dem anderen ${place} übernommen.`
     review.value?.close()
   } catch (reason) {
     error.value = reason instanceof Error ? reason.message : 'Sicherung konnte nicht übernommen werden.'
@@ -248,21 +251,21 @@ async function startEmpty() {
       <div v-if="preview" class="tool-stack">
         <h2 id="review-title" tabindex="-1" autofocus>{{ preview.raw === undefined ? 'Sicherung prüfen' : 'Stände vergleichen' }}</h2>
         <p v-if="combined?.kept" id="review-description">
-          Die Vorschau zeigt die Änderungen gegenüber diesem Tab. Erst beim Speichern wird die zusammengeführte Karte für alle Tabs übernommen.
+          Die Vorschau zeigt die Änderungen gegenüber diesem {{ place }}. Erst beim Speichern wird die zusammengeführte Karte überall übernommen.
         </p>
         <p v-else-if="choosing" id="review-description">
           Prüfe deine Auswahl vor dem Speichern. Bis dahin bleiben beide Stände unverändert.
         </p>
         <p v-else-if="preview.raw !== undefined" id="review-description">
-          Die Zahlen zeigen, was sich beim Wechsel zum gespeicherten Stand aus dem anderen Tab ändert.
-          Deine Änderungen in diesem Tab werden dabei ersetzt. Sichere sie bei Bedarf vorher.
+          Die Zahlen zeigen, was sich beim Wechsel zum gespeicherten Stand aus dem anderen {{ place }} ändert.
+          Deine Änderungen in diesem {{ place }} werden dabei ersetzt. Sichere sie bei Bedarf vorher.
         </p>
         <p v-else id="review-description">„{{ preview.filename }}“ würde die aktuelle Karte vollständig ersetzen. Bis zur Bestätigung bleibt alles unverändert.</p>
         <div v-if="preview.raw !== undefined && !preview.conflicts.length" class="recovery">
           <strong>Änderungen aus beiden Tabs behalten</strong>
           <p v-if="combined" role="status">
-            {{ combined.kept }} {{ combined.kept === 1 ? 'Änderung aus diesem Tab bleibt' : 'Änderungen aus diesem Tab bleiben' }} erhalten.
-            {{ combined.incoming }} {{ combined.incoming === 1 ? 'Änderung kommt' : 'Änderungen kommen' }} aus dem anderen Tab hinzu.
+            {{ combined.kept }} {{ combined.kept === 1 ? `Änderung aus diesem ${place} bleibt` : `Änderungen aus diesem ${place} bleiben` }} erhalten.
+            {{ combined.incoming }} {{ combined.incoming === 1 ? 'Änderung kommt' : 'Änderungen kommen' }} aus dem anderen {{ place }} hinzu.
           </p>
           <p v-else-if="!choosing">Änderungen an verschiedenen Prozessen, Datenflüssen oder BPMN-Dokumenten kannst du vor dem Speichern zusammenführen.</p>
           <button class="button-secondary" :disabled="busy" @click="toggleCombination">
@@ -272,13 +275,13 @@ async function startEmpty() {
         <TabMergeChoices v-if="overlaps.length" :conflicts="overlaps" :choices="versions" :busy="busy" :checked="!!combined"
           @choose="chooseVersion" @check="checkCombination" />
         <p v-if="overlaps.length && combined" class="tool-message" role="status">
-          {{ combined.kept ? 'Auswahl geprüft. Die Übersicht zeigt die Änderungen gegenüber diesem Tab.'
+          {{ combined.kept ? `Auswahl geprüft. Die Übersicht zeigt die Änderungen gegenüber diesem ${place}.`
             : 'Deine Auswahl entspricht dem anderen Stand. Beim Übernehmen werden deine lokalen Änderungen verworfen.' }}
         </p>
         <p v-if="combineMessage" class="tool-message tool-message--warn" role="status">{{ combineMessage }}</p>
         <div v-if="preview.originalFields" class="recovery">
           <strong>Lokale Originaldaten</strong>
-          <p>Du kannst eine geprüfte JSON-Sicherung herunterladen und danach abbrechen. Erst „Karte ersetzen“ ändert den Browserstand.</p>
+          <p>Du kannst eine geprüfte JSON-Sicherung herunterladen und danach abbrechen. Erst „Karte ersetzen“ ändert die gespeicherte Karte.</p>
           <template v-if="preview.originalFields.length">
             <p>Die Kopie ersetzt ungültige Zeichen durch Umbrüche, Leerzeichen oder „�“. Betroffene Textfelder · {{ preview.originalFields.length }}</p>
             <ul>

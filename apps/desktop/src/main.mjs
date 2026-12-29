@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, Menu, protocol, safeStorage, session, shell } from 'electron'
+import { appendFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { desktopResponse, localUrl, origin, page } from './protocol.mjs'
@@ -16,6 +17,15 @@ let gateway
 let settings
 let stopping = false
 let opening = true
+
+// Packaged GUI processes on Windows do not always have a console. Keep
+// startup stages in the disposable test profile only, never provider data.
+function diagnostic(stage) {
+  if (!background) return
+  try {
+    appendFileSync(join(app.getPath('userData'), 'startup-test.log'), stage + '\n')
+  } catch { /* The temporary profile may already be closing. */ }
+}
 
 app.setName('safAIr')
 if (process.platform === 'win32') app.setAppUserModelId('org.safair.desktop')
@@ -92,6 +102,7 @@ function configureMenu() {
       {label:'Anleitung im Browser öffnen', click: () => openLink('https://github.com/P-hinn/safeAIr/blob/main/docs/desktop.md')},
       {label:'Downloads auf GitHub', click: () => openLink('https://github.com/P-hinn/safeAIr/releases/latest')},
       {label:'Datenordner öffnen', click: () => shell.openPath(app.getPath('userData'))},
+      {label:'Lizenzen anzeigen', click: () => shell.openPath(join(resources, 'runtime', 'licenses'))},
       {label:'Über safAIr', click: () => app.showAboutPanel()}
     ]}
   ]))
@@ -131,18 +142,24 @@ async function start() {
   const window = openWindow()
   await window.loadURL(origin + '/_desktop/loading')
   const directory = app.getPath('userData')
+  diagnostic('Opening app profile')
   settings = settingsStore(directory, safeStorage)
-  worker = startRuntime(join(resources, 'runtime'), join(directory, 'policies'), settings.startup)
+  diagnostic('Starting bundled Python')
+  worker = startRuntime(join(resources, 'runtime'), join(directory, 'policies'), settings.startup, diagnostic)
   const address = await worker.ready
+  diagnostic('Starting internal gateway')
   gateway = await makeGateway(client, address)
   worker.stopped.then(() => {
     if (!stopping) {
-      dialog.showErrorBox('safAIr', 'Die lokalen Dienste wurden beendet. Sichere offene Änderungen und starte safAIr neu.')
+      if (background) app.quit()
+      else dialog.showErrorBox('safAIr', 'Die lokalen Dienste wurden beendet. Sichere offene Änderungen und starte safAIr neu.')
     }
   })
+  diagnostic('Checking local health')
   const check = await gateway.request(new Request(origin + '/health'))
   if (!check.ok || (await check.json()).status !== 'ok') throw Error('Die lokalen Dienste antworten nicht vollständig.')
   opening = false
+  diagnostic('Loading dashboard')
   if (!window.isDestroyed()) {
     await window.loadURL(origin + '/')
     window.webContents.navigationHistory.clear()
@@ -163,9 +180,9 @@ if (!app.requestSingleInstanceLock()) {
   })
   app.whenReady().then(start).catch(error => {
     if (stopping) return
-    const hint = error.message?.startsWith('Lokale Dienste') || error.message?.startsWith('Die ') ? error.message :
+    const hint = /^(Lokale Dienste|Die lokalen Dienste|Die mitgelieferte|Zeitüberschreitung)/.test(error.message) ? error.message :
       'Die App konnte nicht vollständig gestartet werden. Installiere safAIr erneut oder prüfe die Zugriffsrechte auf den Datenordner.'
-    if (background) console.error(error.name, hint)
+    if (background) diagnostic([error.name, error.code, hint].filter(Boolean).join(' '))
     else dialog.showErrorBox('safAIr · Start fehlgeschlagen', hint)
     app.quit()
   })

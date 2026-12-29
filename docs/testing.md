@@ -1,5 +1,7 @@
 # safAIr lokal prüfen
 
+Für die Desktop-App gibt es [eigene Installations- und Offline-Tests](../apps/desktop/README.md#installierte-version-testen). Die folgenden Befehle prüfen die Webversion.
+
 Die Tests verwenden Beispieldaten. Empfohlen ist Node.js 26 mit npm wie in der CI. Auch Node.js 22 ab 22.22.3 und 24 ab 24.15.0 werden unterstützt. Für die isolierte Testinstallation brauchst du außerdem Docker Compose und OpenSSL. Starte im Projektverzeichnis.
 
 ## Einmaliger Test mit eigener Datenbank

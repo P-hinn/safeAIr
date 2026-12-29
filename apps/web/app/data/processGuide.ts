@@ -2,7 +2,7 @@ export const landscapeGuide = [
   {
     eyebrow: 'Prozess-Tour',
     title: 'Eine eigene Karte anlegen',
-    description: 'Füge einen Prozess hinzu oder importiere eine BPMN-Datei. Deine Karte bleibt in diesem Browser. Eine Sicherung enthält auch Zuständigkeiten, Datenflüsse und Notizen.',
+    description: 'Füge einen Prozess hinzu oder importiere eine BPMN-Datei. Deine Karte wird lokal gespeichert. Eine Sicherung enthält auch Zuständigkeiten, Datenflüsse und Notizen.',
     target: '[data-process-tour="process-actions"]'
   },
   {

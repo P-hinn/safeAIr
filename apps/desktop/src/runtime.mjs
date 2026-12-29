@@ -7,11 +7,31 @@ import { pathToFileURL } from 'node:url'
 
 const secret = () => randomBytes(32).toString('hex')
 
+// Inventory hints from the server edition refer to .env files, containers
+// and package installs. A desktop user controls connections in Settings.
+function desktopInventory(data) {
+  for (const item of data.engines ?? data.providers ?? data.capabilities ?? []) {
+    const id = item.id ?? item.name
+    const state = item.sourceStatus ?? item.status
+    if (state === 'ready' || state === 'manual') continue
+    if (['ollama', 'provider-ollama'].includes(id)) {
+      item.detail = 'Optional. Aktiviere Ollama in den lokalen Einstellungen und starte den Dienst auf diesem Gerät.'
+    } else if (['llama-guard', 'moderation-service-llama-guard'].includes(id)) {
+      item.detail = 'Optional. Aktiviere Ollama in den lokalen Einstellungen. Die Moderation benötigt das Modell llama-guard3 in Ollama.'
+    } else if (/^(provider-)?(anthropic|openai)$/.test(id)) {
+      if (state === 'not_configured') item.detail = 'Optional. Du kannst einen API-Schlüssel in den lokalen Einstellungen hinterlegen.'
+    } else if (['not_configured', 'not_installed', 'planned'].includes(state) && !['promptfoo', 'garak'].includes(id)) {
+      item.detail = 'Diese optionale Erweiterung ist in der Desktop-Version nicht enthalten.'
+    }
+  }
+  return data
+}
+
 // Deliberately do not inherit API credentials, proxies, PYTHONPATH, virtual
 // environments or tools installed in the user's shell.
 export function runtimeEnv(directory, preferences) {
   const env = {
-    PATH: '', DATA_DIR: directory,
+    PATH: process.platform === 'win32' ? join(process.env.SystemRoot, 'System32') : '', DATA_DIR: directory,
     OPENBLAS_NUM_THREADS: '1', OMP_NUM_THREADS: '1', VECLIB_MAXIMUM_THREADS: '1',
     TLDEXTRACT_CACHE: join(directory, 'suffixes'),
     ...preferences
@@ -22,7 +42,7 @@ export function runtimeEnv(directory, preferences) {
   return env
 }
 
-export function startRuntime(runtime, directory, preferences = {}) {
+export function startRuntime(runtime, directory, preferences = {}, diagnostic = () => {}) {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   const executable = join(runtime, 'python', process.platform === 'win32' ? 'python.exe' : 'bin/python3.12')
   const child = spawn(executable, ['-I', '-B', '-X', 'utf8', join(runtime, 'server.py')], {
@@ -31,22 +51,29 @@ export function startRuntime(runtime, directory, preferences = {}) {
   // Do not write requests, credentials or model inputs to disk. A failure
   // category alone is enough to identify missing components during packaging.
   let category = 'Start'
-  child.stderr.setEncoding('utf8')
-  child.stderr.on('data', data => {
-    const error = data.match(/(?:^|\n)(\w{1,40}Error):/m)
-    if (error) category = error[1]
+  const errors = createInterface({input: child.stderr})
+  errors.on('line', line => {
+    const frame = line.match(/[/\\]([\w.-]+\.py)", line (\d+)/)
+    if (frame) diagnostic('Python ' + frame[1] + ':' + frame[2])
+    const error = line.match(/^(\w{1,40}Error):/)
+    if (error) {
+      category = error[1]
+      diagnostic(category)
+    }
   })
   const stopped = new Promise(resolve => child.once('close', resolve))
   const ready = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       reject(Error('Zeitüberschreitung beim Start der lokalen Dienste.'))
       child.kill()
-    }, 120_000)
-    child.once('error', () => {
+    }, 180_000)
+    child.once('error', error => {
+      diagnostic('Startup ' + error.code)
       clearTimeout(timer)
       reject(Error('Die mitgelieferte Laufzeit konnte nicht gestartet werden.'))
     })
-    child.once('close', () => {
+    child.once('close', (code, signal) => {
+      diagnostic('Worker exit ' + (signal || code))
       clearTimeout(timer)
       reject(Error('Lokale Dienste wurden beendet (' + category + ').'))
     })
@@ -104,6 +131,10 @@ export async function makeGateway(directory, address) {
     const headers = new Headers({'cache-control': 'no-store', 'x-content-type-options': 'nosniff'})
     for (const key of ['content-type', 'content-security-policy', 'location', 'content-disposition']) {
       if (response.headers[key]) headers.set(key, response.headers[key])
+    }
+    if (req.method === 'GET' && response.statusCode === 200 &&
+        /^\/api\/(?:monitoring|[a-z-]+\/v1\/(?:engines|providers))$/.test(url.pathname)) {
+      return Response.json(desktopInventory(response.json()), {headers})
     }
     const empty = req.method === 'HEAD' || [204, 205, 304].includes(response.statusCode)
     return new Response(empty ? null : response.rawPayload, {status: response.statusCode, headers})

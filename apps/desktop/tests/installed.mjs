@@ -1,7 +1,7 @@
 // Launch the installed binary twice. An empty PATH, disposable profile and
 // disabled Internet access exercise the actual first-run path on all platforms.
 import { _electron } from 'playwright'
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
@@ -42,7 +42,7 @@ async function launch(verify) {
       if (/^https?:/.test(req.url())) errors.push('Unexpected request to ' + new URL(req.url()).host)
     })
     await app.context().setOffline(true)
-    await page.waitForURL(origin + '/', {timeout: 145_000})
+    await page.waitForURL(origin + '/', {timeout: 200_000})
     await page.getByRole('button', {name:'Lokale Einstellungen'}).waitFor()
     console.log('Dashboard offline after ' + (Date.now() - started) + ' ms')
     const button = name => page.getByRole('button', {name, exact:true})
@@ -60,6 +60,8 @@ async function launch(verify) {
     await verify({app, page, button, go, api, editor})
     assert.deepEqual(errors, [])
   } catch (error) {
+    const diagnostics = join(profile, 'startup-test.log')
+    if (existsSync(diagnostics)) console.error(readFileSync(diagnostics, 'utf8'))
     if (page && !page.isClosed()) {
       // Only the synthetic data in the disposable test profile.
       console.error(page.url(), (await page.locator('body').innerText()).slice(-900))
@@ -110,13 +112,57 @@ try {
     console.log('PII in both languages and heuristic checks OK')
 
     await go('/playground?mode=chat')
-    await page.getByRole('heading', { name:'Chat mit Lokal' }).waitFor()
+    await page.getByRole('heading', { name:'Chat · Policy „Lokal“' }).waitFor()
     await page.getByPlaceholder('Schreibe eine Nachricht …').fill('Wie viel ist 17 + 5? Antworte nur mit der Zahl.')
     await button('Senden').click()
-    const answer = await page.locator('.chat-feed .reply').innerText({timeout:135_000})
+    await page.locator('.chat-feed article, .chat [role="alert"]').first().waitFor({timeout:135_000})
+    const answer = await page.locator('.chat-feed .reply').innerText()
     assert.ok(answer.trim())
     assert.doesNotMatch(answer, /<think>|<\|im_/)
     console.log('Offline inference with the bundled model OK')
+
+    await go('/docs/')
+    await page.locator('.swagger-ui .opblock').first().waitFor()
+    await go('/process-map')
+    await button('Mit KI erstellen').click()
+    const assistant = page.getByRole('dialog', {name:'KI-Prozessassistent'})
+    assert.match(await assistant.getByLabel('Verarbeitung').innerText(), /offline/)
+    const description = assistant.getByLabel('Prozessbeschreibung')
+    // Use the reference clip from the hash-verified build source, never the
+    // runner's microphone. Run the actual audio decoder and Whisper binary.
+    const sample = resolve('.stage/speech-test.wav')
+    if (existsSync(sample)) {
+      await page.evaluate(encoded => {
+        const wav = Uint8Array.from(atob(encoded), c => c.charCodeAt(0))
+        Object.defineProperty(navigator, 'mediaDevices', {
+          value: { getUserMedia: async () => ({ getTracks: () => [] }) }
+        })
+        window.MediaRecorder = class {
+          static isTypeSupported() { return true }
+          start() { this.state = 'recording' }
+          stop() {
+            this.state = 'inactive'
+            this.ondataavailable({data:new Blob([wav], {type:'audio/wav'})})
+            this.onstop()
+          }
+        }
+      }, readFileSync(sample).toString('base64'))
+      await button('Sprachnotiz aufnehmen').click()
+      await button('Aufnahme stoppen').click()
+      await button('Lokal transkribieren').click()
+      await page.waitForFunction(() => /country/i.test(document.querySelector('.ai-prompt-column textarea').value),
+        undefined, {timeout: 170_000})
+      console.log('Local speech transcription OK')
+    }
+    await description.fill('Die Buchhaltung prüft die Rechnung und gibt die Zahlung frei. Anschließend wird die Rechnung archiviert.')
+    await button('BPMN-Entwurf generieren').click()
+    await assistant.locator('.ai-bpmn-preview .djs-element').first().waitFor({state:'attached', timeout:155_000})
+    await button('Entwurf verwerfen').click()
+    await description.fill('Eingang erfassen\nRechnung prüfen\nZahlung freigeben')
+    await button('BPMN-Entwurf generieren').click()
+    await assistant.getByText('5 Elemente · 0 Lanes').waitFor()
+    await button('Dialog schließen').click()
+    console.log('Local AI draft and exact step sequence OK')
 
     await go(mapPath)
     await page.locator('.bpmn-designer .djs-element').first().waitFor({state:'attached'})

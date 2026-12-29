@@ -30,6 +30,7 @@ const emit = defineEmits<{
   navigationVisibility: [visible: boolean]
 }>()
 
+const desktop = useRuntimeConfig().public.desktop
 const defaultSteps: TourStep[] = [
   {
     eyebrow: 'Willkommen bei safAIr',
@@ -45,7 +46,7 @@ const defaultSteps: TourStep[] = [
   {
     eyebrow: '02 · Prozesse',
     title: 'Deine eigene Prozesskarte',
-    description: 'Starte mit Beispielen, einer leeren Karte oder einem BPMN-Import. Änderungen bleiben in diesem Browser. Lade eine Sicherung für andere Geräte herunter.',
+    description: 'Starte mit Beispielen, einer leeren Karte oder einem BPMN-Import. Änderungen werden lokal gespeichert. Lade eine Sicherung für andere Geräte herunter.',
     target: '[data-onboarding="process-map-link"]'
   },
   {
@@ -68,8 +69,9 @@ const defaultSteps: TourStep[] = [
   },
   {
     eyebrow: '06 · Playground',
-    title: 'Testen ohne Chat-Modell',
-    description: 'Vergleiche zwei Policies mit einer eigenen Eingabe oder der Beispielreihe. Du siehst, welche Schritte den Text ändern oder die Anfrage stoppen.',
+    title: desktop ? 'Lokal testen und chatten' : 'Testen ohne Chat-Modell',
+    description: desktop ? 'Vergleiche Policies oder öffne „Chat“. Mit der Policy „Lokal“ antwortet das eingebaute Modell ohne Internetverbindung.'
+      : 'Vergleiche zwei Policies mit einer eigenen Eingabe oder der Beispielreihe. Du siehst, welche Schritte den Text ändern oder die Anfrage stoppen.',
     target: '[data-onboarding="playground-link"]'
   },
   {

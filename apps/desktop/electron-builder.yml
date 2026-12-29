@@ -61,4 +61,4 @@ nsis:
   createStartMenuShortcut: true
   deleteAppDataOnUninstall: false
   differentialPackage: false
-  runAfterFinish: false
+  runAfterFinish: true

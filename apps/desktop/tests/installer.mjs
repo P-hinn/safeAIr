@@ -40,6 +40,7 @@ let executable
 try {
   executable = windows ? installWindows(destination) : installMac(destination)
   if (!existsSync(executable)) throw Error('Installation failed: ' + executable)
+  console.log('Installer finished. Starting installed application.')
   run(process.execPath, [smoke, executable])
 } finally {
   // Never recursively delete a still-mounted volume or another installation.

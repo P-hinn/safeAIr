@@ -209,6 +209,7 @@ def test_concurrent_provider_lists_share_only_the_pending_request():
 
     asyncio.run(run())
 
+
 def test_desktop_provider_is_opt_in_and_never_uses_cloud(monkeypatch):
     for variable in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OLLAMA_URL"):
         monkeypatch.delenv(variable, raising=False)

@@ -23,6 +23,17 @@ def stop_on_eof():
         os._exit(0)
 
 
+def local_connections_only(event, args):
+    # Ensure an upstream library never fetches a model, telemetry or a
+    # domain list when the app is running without configured cloud accounts.
+    if event == "socket.connect":
+        address = args[1]
+        if isinstance(address, tuple) and address[0] != "127.0.0.1":
+            raise PermissionError("Nur lokale Verbindungen sind aktiviert.")
+    if event == "socket.getaddrinfo" and args[0] not in ("127.0.0.1", b"127.0.0.1", None):
+        raise PermissionError("Keine externe Namensauflösung im lokalen Betrieb.")
+
+
 def tools_catalog():
     """The desktop version contains the inventory, no external scan runners."""
     from fastapi import FastAPI
@@ -70,7 +81,7 @@ async def run():
         from pii import main as pii
         import assistant
 
-        assistant.install()
+        assistant.install(orchestrator.app)
         services = {
             "pii": pii.app, "guardrails": guardrails.app, "moderation": moderation.app,
             "orchestrator": orchestrator.app, "redteam": tools_catalog(),
@@ -105,5 +116,7 @@ async def run():
 
 
 if __name__ == "__main__":
+    if not os.environ.get("OPENAI_API_KEY") and not os.environ.get("ANTHROPIC_API_KEY"):
+        sys.addaudithook(local_connections_only)
     threading.Thread(target=stop_on_eof, daemon=True).start()
     asyncio.run(run())

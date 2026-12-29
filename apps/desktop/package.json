@@ -11,6 +11,7 @@
     "prepare:app": "node build/prepare.mjs",
     "start": "electron .",
     "test": "node --test tests/*.test.mjs",
+    "test:runtime": "node tests/runtime.mjs",
     "pack": "electron-builder --dir --publish never",
     "package": "electron-builder --publish never",
     "test:app": "node tests/installed.mjs",

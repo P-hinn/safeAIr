@@ -88,7 +88,7 @@ function close() {
           <h2 id="connections-title">Lokale Einstellungen</h2>
           <button type="button" class="button-secondary" :disabled="busy" @click="close">Schließen</button>
         </div>
-        <p class="tool-note">Prozesskarte, Regeln und Textprüfungen funktionieren direkt auf diesem Gerät. Unter „Playground“ kannst du mit „Lokal“ auch offline chatten. Die App speichert deine Daten im aktuellen Benutzerkonto.</p>
+        <p class="tool-note">Prozesskarte, Textprüfungen, BPMN-Entwürfe und Sprachnotizen funktionieren offline. Zum Chatten wählst du im Playground die Policy „Lokal“. Die App speichert deine Daten im aktuellen Benutzerkonto.</p>
         <template v-if="values">
           <p v-if="values.unreadable" role="alert" class="tool-message tool-message--warn">
             Gespeicherte Verbindungen konnten nicht gelesen werden. Du kannst sie neu einrichten.
@@ -96,7 +96,7 @@ function close() {
           <label class="tool-check"><input v-model="ollama" type="checkbox" :disabled="busy"> Ollama auf diesem Gerät verwenden</label>
           <p class="tool-note">Optional für weitere Chatmodelle und die Moderation mit Llama Guard 3. Erfordert eine laufende Ollama-Installation auf Port 11434.</p>
           <h3>Optionale Cloud-Dienste</h3>
-          <p class="tool-note">Mit hinterlegtem Schlüssel ruft safAIr die Modellliste beim Anbieter ab. Bei der Nutzung übermittelt es die jeweilige Anfrage. OpenAI ermöglicht auch KI-Prozessentwürfe und Transkription.</p>
+          <p class="tool-note">Mit hinterlegtem Schlüssel ruft safAIr die Modellliste beim Anbieter ab. Bei der Nutzung übermittelt es die jeweilige Anfrage. Im Prozessassistenten kannst du für Entwürfe und Transkription ausdrücklich zu OpenAI wechseln.</p>
           <div v-for="{ id, label } in providers" :key="id" class="key-row">
             <label class="tool-field">{{ label }} API-Schlüssel
               <input v-model="keys[id]" type="password" maxlength="2048" autocomplete="new-password" spellcheck="false"
@@ -121,6 +121,9 @@ function close() {
 <style scoped>
 dialog { box-sizing: border-box; margin: auto; width: min(94vw, 600px); max-height: 92dvh; overflow: auto; padding: 26px; background: var(--paper); color: var(--ink); border: 1px solid var(--ink); }
 dialog::backdrop { background: rgb(20 20 18 / .57); }
+.tool-stack { gap: 16px; }
+.tool-note { margin: 0; }
+.tool-actions { padding-top: 6px; }
 h2, h3 { margin: 0; }
 .key-row { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; }
 .key-row .tool-field { flex: 1 1 250px; min-width: 0; }

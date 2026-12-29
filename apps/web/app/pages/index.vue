@@ -3,6 +3,7 @@ import { calculateProcessMetrics, metricPercent } from '~/composables/useProcess
 
 import { actionsCsv, governanceActions } from '~/utils/actions'
 
+const desktop = useRuntimeConfig().public.desktop
 const { processes, metrics, dataFlows, demoPreset, storageProblem, storageLoaded } = useProcessMap()
 const { data, state, refresh, status } = usePlatformHealth()
 const coverage = computed(() => {
@@ -118,9 +119,9 @@ const statusLabel = (status: string) => status === 'active' ? 'Produktiv' : stat
 
     <div class="workspace-bar">
       <span v-if="!storageLoaded" role="status">Prozesskarte wird geladen …</span>
-      <span v-else-if="storageProblem">{{ storageProblem === 'invalid' ? 'Keine auswertbare Karte' : 'Angaben aus diesem Tab' }}</span>
+      <span v-else-if="storageProblem">{{ storageProblem === 'invalid' ? 'Keine auswertbare Karte' : desktop ? 'Angaben aus diesem Fenster' : 'Angaben aus diesem Tab' }}</span>
       <span v-else-if="demoPreset !== 'custom'"><strong>Beispieldaten</strong> · <NuxtLink to="/process-map">Eigene Karte anlegen oder importieren</NuxtLink></span>
-      <span v-else><strong>Eigene Karte</strong> · Nur in diesem Browser gespeichert</span>
+      <span v-else><strong>Eigene Karte</strong> · {{ desktop ? 'Auf diesem Gerät gespeichert' : 'Nur in diesem Browser gespeichert' }}</span>
       <NuxtLink to="/playground" class="tool-link">Policies testen und vergleichen →</NuxtLink>
     </div>
 

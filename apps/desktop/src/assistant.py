@@ -10,6 +10,13 @@ from orchestrator.policies import PolicyConfig
 MODEL_FILE = Path(__file__).resolve().parents[1] / "models" / "Qwen3-0.6B-Q8_0.gguf"
 CONTEXT = 4096
 ANSWER = 512
+CHAT = (
+    "Du bist der lokale Assistent von safAIr. Antworte direkt, kurz und in der Sprache der Frage. "
+    "Sage bei Unsicherheit, dass du es nicht weißt. Du siehst nur die Chatnachrichten. "
+    "safAIr dokumentiert in der Prozesslandkarte Arbeitsabläufe und Datenflüsse. "
+    "BPMN steht für Business Process Model and Notation. Im Playground kann man Policies "
+    "vergleichen und Nachrichten auf personenbezogene Daten (PII) prüfen."
+)
 
 
 class OfflineChat:
@@ -29,6 +36,9 @@ class OfflineChat:
         return self._model
 
     def chat(self, messages: list[dict]) -> str:
+        return self.complete(CHAT, messages)
+
+    def complete(self, instruction, messages, grammar=None):
         # llama.cpp contexts are mutable. A second window must not interleave
         # messages or silently queue minutes of work behind a long generation.
         if not self._lock.acquire(blocking=False):
@@ -37,10 +47,15 @@ class OfflineChat:
             if sum(len(item["content"]) for item in messages) > 32_000:
                 raise self._too_long()
             model = self._load()
-            prompt = self._prompt(model, messages)
+            prompt = self._prompt(model, instruction, messages)
             if len(prompt) > CONTEXT - ANSWER:
                 raise self._too_long()
-            result = model(prompt, max_tokens=ANSWER, temperature=0, stop=["<|im_end|>", "<|im_start|>"])
+            if grammar is not None:
+                from llama_cpp import LlamaGrammar
+
+                grammar = LlamaGrammar.from_string(grammar, verbose=False)
+            result = model(prompt, max_tokens=ANSWER, temperature=0, grammar=grammar,
+                           stop=["<|im_end|>", "<|im_start|>"])
             answer = result["choices"][0]
             if answer["finish_reason"] != "stop":
                 raise providers.ProviderConfigurationError("Die Antwort war zu lang. Bitte um eine kürzere Antwort.")
@@ -61,14 +76,13 @@ class OfflineChat:
         )
 
     @staticmethod
-    def _prompt(model, messages):
+    def _prompt(model, instruction, messages):
         # Only template delimiters are special tokens. Text supplied by the
         # user (including literal role markers) is encoded as ordinary text.
         def encode(text, special=True):
             return model.tokenize(text.encode("utf-8"), add_bos=False, special=special)
 
-        tokens = encode("<|im_start|>system\nDu bist der lokale Assistent von safAIr. Antworte direkt, "
-                        "kurz und in der Sprache der Frage.<|im_end|>\n")
+        tokens = encode("<|im_start|>system\n" + instruction + "<|im_end|>\n")
         for item in messages:
             if item["role"] not in ("user", "assistant"):
                 raise ValueError("Unbekannte Nachrichtenrolle")
@@ -80,10 +94,13 @@ class OfflineChat:
         return tokens
 
 
-def install():
+def install(app):
+    import process_tools
+
     if not MODEL_FILE.is_file():
         raise FileNotFoundError("Mitgeliefertes Chatmodell fehlt")
     providers.local_model = OfflineChat()
+    process_tools.register(app, providers.local_model)
     llm = {"provider": "local", "model": providers.local_model.name}
     for template in db.DEFAULT_POLICIES:
         template["config"]["llm"] = llm.copy()

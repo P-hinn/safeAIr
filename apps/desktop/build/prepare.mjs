@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Resvg } from '@resvg/resvg-js'
 import { siteIcon } from '../../web/shared/icon.ts'
+import { notices } from './notices.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const staging = join(root, '.stage')
@@ -49,6 +50,7 @@ writeFileSync(join(app, 'package.json'), JSON.stringify({name, productName, desc
 rmSync(join(app, 'src'), {recursive:true, force:true})
 cpSync(join(root, 'src'), join(app, 'src'), {recursive:true, filter: path => !path.endsWith('.py')})
 cpSync(join(web, '.output/public'), join(app, 'www'), {recursive:true})
+notices(staging)
 const html = readFileSync(join(app, 'www/index.html'), 'utf8')
 if (html.includes('http://localhost:8080') || !html.includes('desktop:true')) throw Error('Expected the desktop SPA with local API.')
 

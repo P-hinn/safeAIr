@@ -70,7 +70,7 @@ function download() {
     <template v-else>
       <div class="tool-head">
         <p class="tool-note">
-          <strong>{{ demoPreset === 'custom' ? 'Eigene Karte' : 'Beispieldaten' }}</strong> · Angaben aus diesem Browser.
+          <strong>{{ demoPreset === 'custom' ? 'Eigene Karte' : 'Beispieldaten' }}</strong> · Lokal gespeicherte Angaben.
           Zugeordnete Kontrollen und Monitoring-Status sind manuell dokumentiert.
         </p>
         <div v-if="hasLinks && status !== 'error'" class="review-action">

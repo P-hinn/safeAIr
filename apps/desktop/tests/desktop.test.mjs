@@ -80,7 +80,7 @@ test('Unusable vault and corrupt configuration fail closed', async t => {
 
 test('No ambient providers, runtime paths or proxies are inherited', () => {
   const env = runtimeEnv('profile', {})
-  assert.equal(env.PATH, '')
+  assert.equal(env.PATH, process.platform === 'win32' ? join(process.env.SystemRoot, 'System32') : '')
   for (const key of ['OPENAI_API_KEY','OLLAMA_URL','ANTHROPIC_API_KEY','PYTHONPATH','HTTP_PROXY','HTTPS_PROXY']) {
     assert.ok(!(key in env))
   }

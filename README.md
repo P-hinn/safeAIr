@@ -10,11 +10,25 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-Python%203.12-009688?style=flat-square&logo=fastapi&logoColor=white)
 [![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)](#lokal-starten)
 
-[Arbeitsabläufe](docs/workflows.md) · [Architektur](docs/architecture.md) · [Tool-Matrix](docs/tools.md) · [Testanleitung](docs/testing.md) · [Lokal starten](#lokal-starten) · [API](#api)
+[Desktop installieren](docs/desktop.md) · [Arbeitsabläufe](docs/workflows.md) · [Architektur](docs/architecture.md) · [Tool-Matrix](docs/tools.md) · [Tests](docs/testing.md) · [Docker Compose](#lokal-starten) · [API](#api)
 
 </div>
 
 Mit safAIr dokumentierst du, in welchen Geschäftsprozessen KI zum Einsatz kommt, welche Daten weitergegeben werden und wer die Kontrollen verantwortet. Im Playground kannst du dieselbe Nachricht mit zwei Policies prüfen, bevor du ein Chatmodell verwendest.
+
+## Desktop herunterladen
+
+Lade die passende Datei herunter. Die App bringt Laufzeiten und Modelle mit. Du brauchst weder Docker Desktop noch Python, Node.js, Ollama oder einen API-Schlüssel.
+
+| System | Download | Installation |
+|---|---|---|
+| Mac mit Apple-Chip (M-Serie) | [macOS · Apple Silicon](https://github.com/P-hinn/safeAIr/releases/latest/download/safAIr-macOS-arm64.dmg) | DMG öffnen und safAIr nach „Programme“ ziehen |
+| Mac mit Intel-Prozessor | [macOS · Intel](https://github.com/P-hinn/safeAIr/releases/latest/download/safAIr-macOS-x64.dmg) | DMG öffnen und safAIr nach „Programme“ ziehen |
+| Windows mit x64-Prozessor | [Windows · Setup](https://github.com/P-hinn/safeAIr/releases/latest/download/safAIr-Windows-x64.exe) | EXE starten und im eigenen Benutzerkonto installieren |
+
+Die Installer haben kein verifiziertes Herausgeberzertifikat. Beachte die [Hinweise zu Systemwarnungen, Datensicherung und Updates](docs/desktop.md). [Alle Versionen und Prüfsummen](https://github.com/P-hinn/safeAIr/releases)
+
+Öffne **Playground → Chat** mit der Policy **Lokal**. Auch Prozesskarte, einfache BPMN-Entwürfe, Sprachnotizen und lokale Textprüfungen funktionieren offline. Über die Einstellungen kannst du bei Bedarf weitere Anbieter verbinden.
 
 ![Management-Dashboard](docs/screenshots/dashboard.png)
 
@@ -34,7 +48,7 @@ Mit safAIr dokumentierst du, in welchen Geschäftsprozessen KI zum Einsatz kommt
 
 ## Erste Schritte
 
-1. [Starte die Plattform lokal](#lokal-starten) und öffne den **Playground**. Wähle **Nur PII-Anonymisierung** und als Vergleich **Passthrough**. Das Beispiel mit der fiktiven E-Mail-Adresse funktioniert ohne Modellschlüssel.
+1. Öffne [die Desktop-App](#desktop-herunterladen) oder [starte die Webversion](#lokal-starten). Wähle im **Playground** die Policy **Nur PII-Anonymisierung** und als Vergleich **Passthrough**. Das Beispiel mit der fiktiven E-Mail-Adresse funktioniert ohne Modellschlüssel.
 2. Klicke **Policies vergleichen**. Der Prüfverlauf zeigt, welche Schritte liefen und wo die Nachricht maskiert wurde. Für Ausgaberegeln kannst du eine Beispielantwort ergänzen. Der JSON-Bericht enthält Zeitpunkt, Policy-Namen, IDs, Versionen, Ergebnisse, Prüfschritte und Laufzeiten. Eingaben, Antworten und Fehlertexte lässt er aus.
 3. Öffne **Policies → Nur PII-Anonymisierung → Als Kopie bearbeiten** und stelle **Bei Treffer** auf **Blockieren**. Wähle **Entwurf vor dem Speichern testen** und aktiviere den Vergleich mit der Vorlage. Die Testadresse wird beim Entwurf blockiert und bei der Vorlage maskiert. Erst **Speichern** oder **Speichern und testen** ändert die gemeinsame Policy-Liste.
 4. Öffne im **Dashboard** einen offenen Punkt. Bei einer Übergabe ohne Datenfluss sind Quelle und Ziel bereits ausgewählt. Fehlende Policy-Verknüpfungen führen direkt zum betroffenen Datenfluss. Über **CSV** kannst du die gefilterte Aufgabenliste weitergeben. Die Datei enthält auch Angaben zu Verantwortlichen und Prozessen.
@@ -42,7 +56,7 @@ Mit safAIr dokumentierst du, in welchen Geschäftsprozessen KI zum Einsatz kommt
 6. Über **Prozesslandkarte → Sicherung herunterladen** exportierst du Prozesse, Datenflüsse, Verknüpfungen und BPMN-Dokumente als JSON. **Leere Karte** legt nach Bestätigung einen eigenen Arbeitsbereich an. Vor dem Wiederherstellen siehst du die Unterschiede zum aktuellen Stand. Bei [Widersprüchen zwischen Karte und BPMN](docs/architecture.md#import-und-export) kannst du die Werte je Feld vergleichen und eine geprüfte Kopie herunterladen. Auf kleinen Bildschirmen und bei mehr als 100 Prozessen oder 500 Datenflüssen startet die Listenansicht. Über **Karte** gelangst du zur grafischen Ansicht.
 
 > [!IMPORTANT]
-> Die Prozesskarte liegt im lokalen Speicher des aktuellen Browsers. Eine JSON-Sicherung enthält auch vertrauliche Beschreibungen und Notizen. Bewahre sie geschützt auf. Der BPMN-Export dient dem Austausch mit Modellierungswerkzeugen. Für eine vollständige Wiederherstellung verwende die JSON-Sicherung. Die serverseitigen Policy-Definitionen sind separat in SQLite gespeichert. Eine Sicherung der Karte enthält nur ihre IDs.
+> Die Prozesskarte liegt im jeweiligen App- oder Browserprofil. Eine JSON-Sicherung enthält auch vertrauliche Beschreibungen und Notizen. Bewahre sie geschützt auf. Der BPMN-Export dient dem Austausch mit Modellierungswerkzeugen. Für die Wiederherstellung der Karte verwende die JSON-Sicherung. Die Policy-Definitionen sind separat in SQLite gespeichert. Eine Sicherung der Karte enthält nur ihre IDs.
 
 Über **Policies → JSON exportieren** kannst du einzelne Regeln als Vorlage mitnehmen. **JSON importieren** öffnet die Datei als neuen Entwurf. Sie enthält Name, Regeln, Modell und Anbieter. Beim Speichern entsteht eine neue ID. Ordne die neue Policy den gewünschten Datenflüssen zu. Falls jemand die Original-Policy zwischenzeitlich geändert hat, kannst du deinen Stand als Kopie weiterbearbeiten.
 
@@ -107,7 +121,7 @@ Web-App und Gateway teilen sich das Anmelde-Cookie. Das Gateway leitet API-Anfra
 
 ## Lokal starten
 
-Docker mit Compose genügt. Erstelle beim ersten Start im Projektverzeichnis eine lokale Konfiguration.
+Für die **Webversion** genügt Docker mit Compose. Die [Desktop-App](#desktop-herunterladen) läuft eigenständig und braucht keine der folgenden Einrichtungsschritte. Erstelle für die Webversion beim ersten Start im Projektverzeichnis eine lokale Konfiguration.
 
 ```bash
 cp -n .env.example .env

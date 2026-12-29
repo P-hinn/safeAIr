@@ -23,7 +23,7 @@ const models = {
   de_core_news_sm: 'fec69fec52b1780f2d269d5af7582a5e28028738bd3190532459aeb473bfa3e7'
 }
 
-async function download(base, name, sha256) {
+async function download(base, name, sha256, filename = encodeURIComponent(name)) {
   const file = join(cache, name)
   async function valid(path) {
     if (!existsSync(path)) return false
@@ -32,11 +32,21 @@ async function download(base, name, sha256) {
     return hash.digest('hex') === sha256
   }
   if (!await valid(file)) {
-    const response = await fetch(base + encodeURIComponent(name), { signal: AbortSignal.timeout(600_000) })
-    if (!response.ok) throw Error('Download ' + name + ': HTTP ' + response.status)
-    await pipeline(response.body, createWriteStream(file + '.part'))
-    if (!await valid(file + '.part')) throw Error('SHA-256 mismatch: ' + name)
-    renameSync(file + '.part', file)
+    console.log('Downloading ' + name)
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const response = await fetch(base + filename, { signal: AbortSignal.timeout(600_000) })
+        if (!response.ok) throw Error('Download ' + name + ': HTTP ' + response.status)
+        await pipeline(response.body, createWriteStream(file + '.part'))
+        if (!await valid(file + '.part')) throw Error('SHA-256 mismatch: ' + name)
+        renameSync(file + '.part', file)
+        break
+      } catch (error) {
+        rmSync(file + '.part', { force:true })
+        if (attempt === 3) throw error
+        await new Promise(done => setTimeout(done, 2_000 * attempt))
+      }
+    }
   }
   return file
 }
@@ -57,11 +67,25 @@ const model = await download(
   'https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/',
   modelName, '9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031'
 )
+const speech = await download(
+  'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/',
+  'ggml-base-q5_1.bin', '422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898'
+)
+const whisper = await download(
+  'https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/', 'whisper-1.9.6.tar.gz',
+  '7ab15dc88022d2425ad94dcffd8abbf1b6d7018089b4e48d6b40780738e0b445', 'v1.9.6'
+)
 
 rmSync(runtime, { recursive: true, force: true })
 mkdirSync(runtime, { recursive: true })
 execFileSync('tar', ['-xzf', archive, '-C', runtime], { stdio: 'inherit' })
 const windows = process.platform === 'win32'
+const cpu = [
+  '-DGGML_NATIVE=OFF', '-DGGML_OPENMP=OFF', '-DGGML_CCACHE=OFF', '-DGGML_METAL=OFF',
+  ...(windows ? ['-DGGML_AVX2=OFF', '-DGGML_FMA=OFF', '-DGGML_F16C=OFF', '-DGGML_AVX=OFF']
+    : ['-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0'])
+]
+const cores = process.env.CMAKE_BUILD_PARALLEL_LEVEL || '4'
 const python = join(runtime, 'python', windows ? 'python.exe' : 'bin/python3.12')
 const packages = join(runtime, 'packages')
 const install = [
@@ -74,13 +98,28 @@ execFileSync('uv', [...install, '--no-cache', '--require-hashes', '-r', join(roo
   stdio: 'inherit',
   env: {
     ...process.env,
-    CMAKE_BUILD_PARALLEL_LEVEL: process.env.CMAKE_BUILD_PARALLEL_LEVEL || '4',
-    CMAKE_ARGS: '-DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_CCACHE=OFF -DLLAMA_CURL=OFF ' +
-      (windows ? '-DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_AVX=OFF' : '-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0'),
-    MACOSX_DEPLOYMENT_TARGET: '14.0'
+    CMAKE_BUILD_PARALLEL_LEVEL: cores,
+    CMAKE_ARGS: [...cpu, '-DLLAMA_CURL=OFF'].join(' '),
+    ...(!windows && { MACOSX_DEPLOYMENT_TARGET: '14.0' })
   }
 })
 cpSync(model, join(runtime, 'models', modelName))
+cpSync(speech, join(runtime, 'models/ggml-base-q5_1.bin'))
+// Compile only the offline CLI. No server, microphones, model downloads
+// or external media libraries. The test WAV stays outside the installer.
+const source = join(root, '.stage', 'whisper.cpp-1.9.6')
+const build = join(root, '.stage', 'whisper-build')
+rmSync(source, {force:true, recursive:true})
+rmSync(build, {force:true, recursive:true})
+execFileSync('tar', ['-xzf', whisper, '-C', join(root, '.stage')], {stdio:'inherit'})
+execFileSync('cmake', [
+  '-S', source, '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', '-DBUILD_SHARED_LIBS=OFF',
+  '-DWHISPER_BUILD_TESTS=OFF', '-DWHISPER_BUILD_SERVER=OFF', '-DWHISPER_CURL=OFF', ...cpu
+], {stdio:'inherit'})
+execFileSync('cmake', ['--build', build, '--target', 'whisper-cli', '--parallel', cores], {stdio:'inherit'})
+const binary = windows ? 'whisper-cli.exe' : 'whisper-cli'
+cpSync(join(build, 'bin', binary), join(runtime, 'python', binary))
+cpSync(join(source, 'samples/jfk.wav'), join(root, '.stage', 'speech-test.wav'))
 cpSync(join(root, 'licenses'), join(runtime, 'licenses'), {recursive:true})
 // No pip, package-manager entry points or absolute build-machine shebangs.
 for (const path of ['bin', 'Scripts', 'lib', 'include']) rmSync(join(packages, path), { recursive: true, force: true })
@@ -113,6 +152,7 @@ for (const name of ['pii-service', 'guardrails-service', 'moderation-service', '
 }
 cpSync(join(root, 'src/server.py'), join(runtime, 'server.py'))
 cpSync(join(root, 'src/assistant.py'), join(runtime, 'modules/assistant.py'))
+cpSync(join(root, 'src/process_tools.py'), join(runtime, 'modules/process_tools.py'))
 execFileSync(python, ['-I', '-B', '-X', 'utf8', '-c', [
   'import sys, importlib.metadata as md',
   'sys.path.insert(0,sys.argv[1])',

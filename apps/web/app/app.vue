@@ -266,13 +266,14 @@ watch(sidebarCollapsed, (value) => {
       <main id="main-content" class="main" tabindex="-1">
         <div v-if="storageProblem && route.path !== '/process-map'" class="tool-message tool-message--warn session-notice" role="alert">
           <template v-if="storageProblem === 'conflict'">
-            <span>Die Prozesskarte wurde in einem anderen Tab geändert. Hier siehst du noch den Stand dieses Tabs.</span>
+            <span v-if="config.public.desktop">Die Karte wurde in einem anderen Fenster geändert. Deine Änderungen bleiben hier sichtbar.</span>
+            <span v-else>Die Prozesskarte wurde in einem anderen Tab geändert. Hier siehst du noch den Stand dieses Tabs.</span>
             <button v-if="canRefresh" class="button-secondary" @click="refreshMap">Neuen Kartenstand laden</button>
             <NuxtLink class="tool-link" to="/process-map">Stände vergleichen</NuxtLink>
             <span v-if="refreshError">{{ refreshError }}</span>
           </template>
           <template v-else>
-            {{ storageProblem === 'invalid' ? 'Die lokale Prozesskarte ist nicht lesbar.' : 'Der Browserspeicher ist nicht verfügbar oder voll.' }}
+            {{ storageProblem === 'invalid' ? 'Die lokale Prozesskarte ist nicht lesbar.' : 'Der lokale Speicher ist nicht verfügbar oder voll.' }}
             <NuxtLink class="tool-link" to="/process-map">Speicherstatus prüfen</NuxtLink>
           </template>
         </div>
@@ -366,10 +367,12 @@ a { color: inherit; }
   background: var(--sidebar);
   color: var(--ink);
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
   transition: width 180ms ease, transform 200ms ease;
 }
 
-.sidebar--collapsed { width: 72px; overflow-x: hidden; }
+.sidebar--collapsed { width: 72px; }
 .sidebar--collapsed .brand-block { padding-inline: 16px; justify-content: center; }
 .sidebar--collapsed .brand > span:last-child, .sidebar--collapsed .nav-group-label, .sidebar--collapsed .nav-item > span, .sidebar--collapsed .system-indicator, .sidebar--collapsed .sidebar-footer > p { display: none; }
 .sidebar--collapsed .side-nav { padding-inline: 9px; }

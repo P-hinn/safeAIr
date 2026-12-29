@@ -117,7 +117,7 @@ async function send() {
 <template>
   <section class="tool-stack card chat" aria-label="Chat mit Policy">
     <div class="tool-head">
-      <h2>Chat mit {{ policy.name }}</h2>
+      <h2>Chat · Policy „{{ policy.name }}“</h2>
       <div class="tool-actions">
         <button v-if="turns.length" class="button-secondary" :disabled="busy" aria-describedby="chat-report-info" @click="exportChat">
           Chatbericht herunterladen
@@ -135,7 +135,7 @@ async function send() {
         </select>
       </label>
       <ModelInput v-model="model" list="chat-models" :models="current?.models"
-        :disabled="busy || status !== 'success' || !providerUsable(current)" />
+        :disabled="busy || status !== 'success' || !providerUsable(current) || (provider === 'local' && current?.models.includes(model))" />
       <button class="button-ghost" :disabled="busy || status === 'pending'" @click="refresh()">Anbieter neu laden</button>
     </div>
     <div v-if="customTarget" class="tool-message tool-message--warn">
@@ -161,7 +161,7 @@ async function send() {
     <p v-if="!activeSteps(policy.config, 'prompt').length" class="tool-message tool-message--warn">
       Keine Eingabeprüfung aktiv. Die Nachricht wird unverändert an den Anbieter gesendet.
     </p>
-    <p class="tool-note">Beim Senden verarbeiten die aktiven Prüfdienste und {{ current?.title || 'das Modell' }} die Nachricht. Aktive Guardrails und Moderationsdienste sehen die Antwort vor einer möglichen Maskierung. Ein Wechsel der Policy, des Anbieters oder des Modells leert den Verlauf.</p>
+    <p class="tool-note">Beim Senden verarbeiten die aktiven Prüfdienste und {{ provider === 'local' ? 'das lokale Modell' : current?.title || 'das Modell' }} die Nachricht. Aktive Guardrails und Moderationsdienste sehen die Antwort vor einer möglichen Maskierung. Ein Wechsel der Policy, des Anbieters oder des Modells leert den Verlauf.</p>
     <ChatLog v-if="turns.length" :turns="turns" />
     <p v-if="turns.length" id="chat-report-info" class="tool-note">
       Der Chatbericht enthält die Prüfungen aller Beiträge ohne Nachrichtentexte, Modell-ID und Fehlerdetails.
