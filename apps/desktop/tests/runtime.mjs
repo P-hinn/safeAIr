@@ -12,6 +12,7 @@ process.env.OPENAI_API_KEY = 'synthetic-unused-test-value'
 const worker = startRuntime(resolve(process.argv[2] || '.stage/runtime'), profile, {}, console.log)
 try {
   const address = await worker.ready
+  console.log('Private runtime started')
   const root = new URL(address).origin
   assert.equal((await fetch(root + '/pii/health')).status, 404)
   assert.equal((await fetch(address + '/pii/health', {headers:{origin:'https://example.org'}})).status, 404)
@@ -28,6 +29,9 @@ try {
   assert.deepEqual(draft.activities.slice(1, -1).map(a => a.name), steps)
   assert.equal(draft.flows.length, steps.length + 1)
   assert.equal((await request('draft', JSON.stringify({description:'x'.repeat(3001)}))).status, 422)
+  assert.equal((await request('draft', JSON.stringify({
+    description:steps.join('\n'), company_context:'x'.repeat(1001)
+  }))).status, 422)
   assert.equal((await request('transcribe', Buffer.alloc(32_000), 'application/octet-stream')).status, 422)
   assert.equal((await request('transcribe', '{}')).status, 415)
   console.log('Private runtime, default connections and local input handling OK')

@@ -42,23 +42,28 @@ export function runtimeEnv(directory, preferences) {
   return env
 }
 
-export function startRuntime(runtime, directory, preferences = {}, diagnostic = () => {}) {
+export function startRuntime(runtime, directory, preferences = {}, diagnostic) {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
-  const executable = join(runtime, 'python', process.platform === 'win32' ? 'python.exe' : 'bin/python3.12')
-  const child = spawn(executable, ['-I', '-B', '-X', 'utf8', join(runtime, 'server.py')], {
-    cwd: runtime, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnv(directory, preferences)
+  const windows = process.platform === 'win32'
+  const executable = join(runtime, 'python', windows ? 'python.exe' : 'bin/python3.12')
+  const args = ['-I', '-B', '-X', 'utf8', join(runtime, 'server.py')]
+  if (diagnostic) args.push('--test-startup')
+  const child = spawn(executable, args, {
+    cwd: runtime, windowsHide: true, stdio: [windows ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+    env: runtimeEnv(directory, preferences)
   })
   // Do not write requests, credentials or model inputs to disk. A failure
   // category alone is enough to identify missing components during packaging.
   let category = 'Start'
   const errors = createInterface({input: child.stderr})
   errors.on('line', line => {
+    if (/^startup: (interpreter|services|assistant|language models|database|listener)$/.test(line)) diagnostic?.(line)
     const frame = line.match(/[/\\]([\w.-]+\.py)", line (\d+)/)
-    if (frame) diagnostic('Python ' + frame[1] + ':' + frame[2])
+    if (frame) diagnostic?.('Python ' + frame[1] + ':' + frame[2])
     const error = line.match(/^(\w{1,40}Error):/)
     if (error) {
       category = error[1]
-      diagnostic(category)
+      diagnostic?.(category)
     }
   })
   const stopped = new Promise(resolve => child.once('close', resolve))
@@ -68,12 +73,12 @@ export function startRuntime(runtime, directory, preferences = {}, diagnostic = 
       child.kill()
     }, 180_000)
     child.once('error', error => {
-      diagnostic('Startup ' + error.code)
+      diagnostic?.('Startup ' + error.code)
       clearTimeout(timer)
       reject(Error('Die mitgelieferte Laufzeit konnte nicht gestartet werden.'))
     })
     child.once('close', (code, signal) => {
-      diagnostic('Worker exit ' + (signal || code))
+      diagnostic?.('Worker exit ' + (signal || code))
       clearTimeout(timer)
       reject(Error('Lokale Dienste wurden beendet (' + category + ').'))
     })
@@ -91,9 +96,8 @@ export function startRuntime(runtime, directory, preferences = {}, diagnostic = 
     })
   })
   function stop() {
-    // Closing the parent's pipe works even on Windows, where signal handlers
-    // are not guaranteed to run. The same happens on an unexpected parent exit.
-    child.stdin.end()
+    if (windows) child.kill()
+    else child.stdin.end()
     return stopped
   }
   return {ready, stopped, stop}

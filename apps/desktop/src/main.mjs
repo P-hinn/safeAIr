@@ -145,7 +145,8 @@ async function start() {
   diagnostic('Opening app profile')
   settings = settingsStore(directory, safeStorage)
   diagnostic('Starting bundled Python')
-  worker = startRuntime(join(resources, 'runtime'), join(directory, 'policies'), settings.startup, diagnostic)
+  worker = startRuntime(join(resources, 'runtime'), join(directory, 'policies'), settings.startup,
+    background ? diagnostic : undefined)
   const address = await worker.ready
   diagnostic('Starting internal gateway')
   gateway = await makeGateway(client, address)

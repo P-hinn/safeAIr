@@ -1,6 +1,7 @@
 """Private desktop runtime. Only the supervising app receives the endpoint."""
 
 import asyncio
+import faulthandler
 import json
 import os
 import secrets
@@ -14,9 +15,20 @@ ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT / "modules"), str(ROOT / "packages")]
 
 
-def stop_on_eof():
-    # The pipe also closes when Electron crashes or an installer stops it.
+def supervise_parent():
+    # On Windows, a blocking CRT read on stdin can deadlock libraries which
+    # inspect that same descriptor during import. Wait on our parent process
+    # itself, as multiprocessing does. On macOS, use the app's private pipe.
     try:
+        if sys.platform == "win32":
+            import _winapi
+
+            parent = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, os.getppid())
+            try:
+                _winapi.WaitForSingleObject(parent, _winapi.INFINITE)
+            finally:
+                _winapi.CloseHandle(parent)
+            return
         while os.read(0, 1):
             pass
     finally:
@@ -73,14 +85,17 @@ async def run():
         for name in ("pii", "guardrails", "moderation"):
             os.environ[name.upper() + "_SERVICE_URL"] = f"{address}/{name}"
 
+        print("startup: services", file=sys.stderr, flush=True)
         import uvicorn
         from fastapi.responses import Response
         from guardrails import main as guardrails
         from moderation import main as moderation
         from orchestrator import main as orchestrator
         from pii import main as pii
+
         import assistant
 
+        print("startup: assistant", file=sys.stderr, flush=True)
         assistant.install(orchestrator.app)
         services = {
             "pii": pii.app, "guardrails": guardrails.app, "moderation": moderation.app,
@@ -105,18 +120,25 @@ async def run():
             async def startup(self, sockets=None):
                 await super().startup(sockets)
                 if self.started:
+                    faulthandler.cancel_dump_traceback_later()
                     print(json.dumps({"address": address}), flush=True)
 
         async with AsyncExitStack() as stack:
+            print("startup: language models", file=sys.stderr, flush=True)
             await stack.enter_async_context(pii.lifespan(pii.app))
+            print("startup: database", file=sys.stderr, flush=True)
             await stack.enter_async_context(orchestrator.lifespan(orchestrator.app))
+            print("startup: listener", file=sys.stderr, flush=True)
             config = uvicorn.Config(route, lifespan="off", access_log=False, log_config=None,
                                     proxy_headers=False, ws="none", server_header=False)
             await Server(config).serve(sockets=[listener])
 
 
 if __name__ == "__main__":
+    print("startup: interpreter", file=sys.stderr, flush=True)
+    if "--test-startup" in sys.argv:
+        faulthandler.dump_traceback_later(45)
     if not os.environ.get("OPENAI_API_KEY") and not os.environ.get("ANTHROPIC_API_KEY"):
         sys.addaudithook(local_connections_only)
-    threading.Thread(target=stop_on_eof, daemon=True).start()
+    threading.Thread(target=supervise_parent, daemon=True).start()
     asyncio.run(run())

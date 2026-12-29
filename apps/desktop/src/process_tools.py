@@ -6,13 +6,18 @@ import os
 import re
 import subprocess
 import wave
+from itertools import pairwise
 from pathlib import Path
 from threading import Lock
 
 from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from orchestrator.process_generation import (
-    DraftActivity, DraftFlow, ProcessDraft, ProcessGenerationRequest, validate_graph,
+    DraftActivity,
+    DraftFlow,
+    ProcessDraft,
+    ProcessGenerationRequest,
+    validate_graph,
 )
 from orchestrator.providers import ProviderConfigurationError
 
@@ -42,6 +47,8 @@ def draft(model, request):
     description = request.description
     if len(description) > 3_000:
         raise failure("Kürze die lokale Beschreibung auf höchstens 3.000 Zeichen.")
+    if len(request.company_context or "") > 1_000:
+        raise failure("Kürze den lokalen Kontext auf höchstens 1.000 Zeichen.")
     lines = [line.strip() for line in description.splitlines() if line.strip()]
     if len(lines) > 1 and not request.company_context:
         steps = [re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", line) for line in lines]
@@ -64,14 +71,14 @@ def draft(model, request):
     activities.append(DraftActivity(id="End", name="Ende", bpmn_element_type="endEvent"))
     flows = [
         DraftFlow(id=f"Flow_{i}", source=source.id, target=target.id)
-        for i, (source, target) in enumerate(zip(activities, activities[1:]), start=1)
+        for i, (source, target) in enumerate(pairwise(activities), start=1)
     ]
     return validate_graph(ProcessDraft(
         name=title, description=description, activities=activities, flows=flows,
-        assumptions=[note], warnings=[
+        assumptions=[note], warnings=[(
             "Der Entwurf ist linear. Ergänze Entscheidungen, Zuständigkeiten und Kontrollen im Designer. "
             "Prüfe die vorbelegten Werte für Ausführung und Risiko."
-        ],
+        )],
     ))
 
 

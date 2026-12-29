@@ -19,6 +19,12 @@ extraResources:
       - '**/*'
       - '!**/__pycache__/**'
       - '!**/*.pyc'
+      # Do not unpack thousands of third-party test fixtures, development
+      # headers or a bundled pip installer on the user's machine.
+      - '!packages/**/tests/**'
+      - '!python/include/**'
+      - '!python/lib/python3.12/ensurepip/**'
+      - '!python/Lib/ensurepip/**'
 electronLanguages:
   - de
   - en
